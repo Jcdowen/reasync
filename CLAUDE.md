@@ -46,7 +46,11 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
 - **Security:** only files inside the session folder are ever sent or received. Updates only ever go to
   a strictly higher version (the same version only when the client reports `incomplete`, i.e. missing
   files). Only names in `UPDATE_FILES` are written. The server must prove it knows the server-code
-  secret before a client accepts an update, and users approve updates. Codes never appear in Discord
+  secret before a client accepts an update, and the update offer (version, build, file list with sha256) is
+  signed for that connection with `update_sig` (`sig_server` with the server secret, `sig` with the project
+  secret); clients refuse unsigned offers. Users approve updates. Wrong codes are throttled per address
+  (`AUTH_FAIL_MAX`), pre-auth lines are capped (`PREAUTH_LIMIT`), received files are capped
+  (`receive_problem`). Codes never appear in Discord
   channels. The Discord bot token stays on the server.
 - **Old clients must keep working through an update.** Lessons learned:
   - Launchers before 1.3.0 reject any update containing an unknown file, so the server sends them only
@@ -56,6 +60,7 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   - Something the server needs that an older server's dashboard-update wouldn't copy (`SERVER_FILES`)
     can be found in `data/client` (see `load_discord`).
   - Test the path from the previous release (`test/fixtures/ReaSync-1.2.8.zip` is used for this).
+- **The bridge leaves the session when REAPER closes** (`reaper_watch`: only after REAPER was seen running).
 - **ReaSync must not affect REAPER when not in a multi-user session.** Never rebind Ctrl+Z (an old
   version did, and the launcher still removes that binding).
 - **Lua:** at most 200 locals in the main chunk, so new helpers go in the `K`, `U` and `timers` tables.

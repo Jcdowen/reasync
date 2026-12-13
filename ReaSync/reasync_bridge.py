@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.3.4"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.3.5"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 
@@ -550,6 +550,58 @@ def build_id(manifest) -> str:
     for f in manifest:
         h.update(f["name"].encode() + b"\0" + f["sha256"].encode())
     return h.hexdigest()[:12]
+
+
+REAPER_CHECK_EVERY, REAPER_GONE_AFTER = 5, 10   # seconds: how the bridge notices REAPER was closed
+MAX_RECEIVE_FILE = 16 * 1024 ** 3   # biggest single file this computer takes from anyone
+MIN_FREE_DISK = 2 * 1024 ** 3       # never fill the disk below this
+MAX_INCOMING = 16
+
+
+def receive_problem(folder, size, receiving, max_size=MAX_RECEIVE_FILE, min_free=MIN_FREE_DISK,
+                    max_incoming=MAX_INCOMING):
+    """Why a file offer must be refused (None if it's fine): too big, too many at once, or the disk is full."""
+    if size < 0 or size > max_size:
+        return f"too big ({size / 1e9:.1f} GB)"
+    if receiving >= max_incoming:
+        return "too many files at once"
+    try:
+        free = shutil.disk_usage(str(folder)).free
+    except OSError:
+        return None
+    if free - size < min_free:
+        return f"not enough free disk space ({free / 1e9:.1f} GB free)"
+    return None
+
+
+def reaper_process_running():
+    """True/False: is REAPER running on this computer? None when it can't be told."""
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/fi", "imagename eq reaper.exe", "/nh"], capture_output=True,
+                                 timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            return b"reaper.exe" in out.lower()
+        name = "REAPER" if sys.platform == "darwin" else "reaper"
+        return subprocess.run(["pgrep", "-x", name], capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def update_sig(key: bytes, cnonce, version, build, files) -> str:
+    """Signs an update offer for one connection (the client's cnonce), so nobody on the network path
+    can swap the file list: the files themselves are then checked against its sha256s."""
+    body = json.dumps({"v": str(version), "b": str(build),
+                       "f": [[str(f.get("name")), int(f.get("size") or 0), str(f.get("sha256"))]
+                             for f in files if isinstance(f, dict)]}, separators=(",", ":"), sort_keys=True)
+    return hmac.new(key, ("update:" + str(cnonce) + ":" + body).encode(), hashlib.sha256).hexdigest()
+
+
+def update_sig_ok(key: bytes, cnonce, msg, sig_field="sig") -> bool:
+    try:
+        want = update_sig(key, cnonce, msg.get("version"), msg.get("build"), msg.get("files") or [])
+    except (TypeError, ValueError):
+        return False
+    return bool(cnonce) and hmac.compare_digest(str(msg.get(sig_field, "")), want)
 
 
 def version_tuple(v) -> tuple:
@@ -1516,7 +1568,12 @@ class Bridge:
             except (KeyError, TypeError, ValueError):
                 pass
         elif t == "file_offer":
-            fid, size, digest = msg["id"], int(msg["size"]), msg.get("sha1", "")
+            fid, size, digest = msg["id"], int(msg["size"]), str(msg.get("sha1", ""))
+            problem = receive_problem(self.media_dir(), size, len(peer.incoming))
+            if problem:
+                log(f"not taking {str(msg.get('name', 'a file'))[:80]} from {peer.name}: {problem}")
+                await peer.send({"type": "file_reply", "id": fid, "want": False})
+                return
             # checksums / folder search run on a worker thread so nobody else waits
             local, have = await asyncio.get_running_loop().run_in_executor(
                 None, self.pick_local_name, msg.get("name", "file"), size, digest)
@@ -1539,6 +1596,12 @@ class Bridge:
             inc = peer.incoming.get(msg.get("id"))
             if inc:
                 data = base64.b64decode(msg["data"])
+                if inc["done"] + len(data) > inc["size"]:   # more than announced: stop it
+                    peer.incoming.pop(msg.get("id"), None)
+                    inc["fh"].close()
+                    inc["part"].unlink(missing_ok=True)
+                    log(f"{peer.name} sent more of {inc['final'].name} than its size - dropped it")
+                    return
                 inc["fh"].write(data)
                 inc["h"].update(data)
                 inc["done"] += len(data)
@@ -1562,8 +1625,15 @@ class Bridge:
                         if pid in self.peers and pid != peer.pid:
                             self.queue_file(self.peers[pid], str(inc["final"]))
         elif t == "update_available" and self.role == "join":
+            sc = parse_server_code(getattr(self.args, "server", "") or "")
+            if sc:   # a ReaSync server: the offer must be signed with the server code's secret
+                signed = update_sig_ok(sc[2].encode(), getattr(self, "cnonce", ""), msg, "sig_server")
+            else:    # an old-style host: signed with the pairing code
+                signed = bool(self.password) and update_sig_ok(self.password, getattr(self, "cnonce", ""), msg)
             if not self.host_verified:
                 log("the host offered an update, but it couldn't prove it knows the pairing code - ignored")
+            elif not signed:
+                log("an update offer arrived without a valid signature from the server - ignored")
             elif (version_tuple(msg.get("version")) < version_tuple(VERSION) or
                   (version_tuple(msg.get("version")) == version_tuple(VERSION) and not self.files_missing())):
                 log(f"the server has ReaSync {msg.get('version')} - not newer than mine ({VERSION}), keeping mine")
@@ -1601,6 +1671,10 @@ class Bridge:
             self.install_update()
         elif t == "import_offer" and self.role == "join" and getattr(self.args, "project", None) is not None:
             # a new project someone uploaded as a .zip: we're the first to open it, so we unpack and upload it
+            problem = receive_problem(self.dir, int(msg.get("size", 0)), 0, max_size=8 * 1024 ** 3)
+            if problem:
+                log(f"not getting the uploaded project: {problem}")
+                return
             (self.dir / "imports").mkdir(exist_ok=True)
             part = self.dir / "imports" / f"project-{self.args.project}.zip.part"
             self.import_in = {"fh": open(part, "wb"), "part": part, "h": hashlib.sha1(), "size": int(msg.get("size", 0)),
@@ -1609,6 +1683,12 @@ class Bridge:
             await peer.send({"type": "import_request"})
         elif t == "import_chunk" and getattr(self, "import_in", None):
             data = base64.b64decode(msg.get("data", ""))
+            if self.import_in["done"] + len(data) > self.import_in["size"]:
+                imp, self.import_in = self.import_in, None
+                imp["fh"].close()
+                imp["part"].unlink(missing_ok=True)
+                log("the uploaded project was bigger than announced - dropped it")
+                return
             self.import_in["fh"].write(data)
             self.import_in["h"].update(data)
             self.import_in["done"] += len(data)
@@ -1662,8 +1742,11 @@ class Bridge:
                     and version_tuple(VERSION) >= version_tuple(hello.get("version", "0"))):
                 log(f"{peer_name} runs ReaSync {hello.get('version', '?')} ({hello.get('build')}); "
                     f"offering this computer's {VERSION} ({self.build})")
-                asyncio.ensure_future(peer.send({"type": "update_available", "version": VERSION,
-                                                 "build": self.build, "from": self.name, "files": self.manifest}))
+                offer = {"type": "update_available", "version": VERSION, "build": self.build,
+                         "from": self.name, "files": self.manifest}
+                if self.password:
+                    offer["sig"] = update_sig(self.password, hello.get("cnonce"), VERSION, self.build, self.manifest)
+                asyncio.ensure_future(peer.send(offer))
         tasks = [asyncio.ensure_future(self.ping_loop(peer)), asyncio.ensure_future(self.ops_sender(peer)),
                  asyncio.ensure_future(self.file_sender(peer))]
         try:
@@ -1860,6 +1943,7 @@ class Bridge:
                     raise ConnectionError(wl.get("error", "rejected"))
                 self.host_verified = bool(self.password) and hmac.compare_digest(
                     str(wl.get("proof", "")), self.mac("host:" + cnonce))
+                self.cnonce = cnonce   # update offers on this connection are signed with it
                 sock = writer.get_extra_info("socket")
                 if sock is not None:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1896,6 +1980,34 @@ class Bridge:
                     return
             await asyncio.sleep(3)
 
+    async def reaper_watch(self):
+        """Leave the session when REAPER closes: once REAPER has been seen running, and it's then gone
+        for REAPER_GONE_AFTER seconds, say goodbye to the server and stop. (Never before REAPER was seen,
+        so a slow REAPER start doesn't end the session.)"""
+        loop = asyncio.get_running_loop()
+        seen, gone_since = False, None
+        while True:
+            await asyncio.sleep(REAPER_CHECK_EVERY)
+            running = await loop.run_in_executor(None, reaper_process_running)
+            if running is None:
+                continue
+            if running:
+                seen, gone_since = True, None
+                continue
+            if not seen:
+                continue
+            gone_since = gone_since or time.monotonic()
+            if time.monotonic() - gone_since < REAPER_GONE_AFTER:
+                continue
+            log("REAPER was closed - leaving the session")
+            for p in list(self.peers.values()):
+                try:
+                    await asyncio.wait_for(p.send({"type": "bye"}), 3)
+                    p.writer.close()
+                except (ConnectionError, OSError, asyncio.TimeoutError):
+                    pass
+            os._exit(0)
+
     async def main(self):
         def on_loop_error(loop, ctx):
             exc = ctx.get("exception")
@@ -1908,6 +2020,7 @@ class Bridge:
             f"installed in {install_dir()}")
         asyncio.ensure_future(self.status_loop())
         asyncio.ensure_future(self.pump_outbox())
+        asyncio.ensure_future(self.reaper_watch())
         asyncio.get_running_loop().run_in_executor(None, self.refresh_stale_copies)
         if self.role == "host":
             await self.run_host()

@@ -195,6 +195,8 @@ class WebUI:
                 h = await asyncio.wait_for(reader.readline(), 10)
                 if h in (b"\r\n", b"\n", b""):
                     break
+                if len(headers) >= 100:
+                    return await self.send(writer, 400, "text/plain", b"too many headers")
                 k, _, v = h.decode("latin-1").partition(":")
                 headers[k.strip().lower()] = v.strip()
             n = int(headers.get("content-length") or 0)

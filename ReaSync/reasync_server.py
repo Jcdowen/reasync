@@ -51,6 +51,12 @@ MAX_IMPORT = 8 * 1024 ** 3            # biggest project .zip the dashboard takes
 TEST_CHUNK_DELAY = float(os.environ.get("REASYNC_TEST_CHUNK_DELAY") or 0)   # (tests: slow transfers down)
 MAX_UPDATE_ZIP = 64 * 1024 ** 2       # biggest ReaSync update .zip the dashboard takes
 MAX_UPDATE_FILE = 32 * 1024 ** 2
+PREAUTH_LIMIT = 1024 * 1024           # biggest message before someone has proved a code (sessions get LINE_LIMIT)
+AUTH_FAIL_MAX, AUTH_FAIL_WINDOW = 20, 600   # wrong codes per address in that many seconds, then it's refused
+PREAUTH_PER_IP = 10                   # connections per address still proving a code
+MAX_MEDIA_FILE = 16 * 1024 ** 3       # biggest single file anyone may send
+MIN_FREE_DISK = 2 * 1024 ** 3         # files are refused when they'd leave less than this free
+MAX_INCOMING = 16                     # files one person may be sending at the same time
 SERVER_FILES = ("reasync_server.py", "reasync_web.py", "reasync_bridge.py", "reasync_discord.py")   # what runs the server
 HERE = Path(os.path.abspath(__file__)).parent
 # what launchers before 1.3.0 accept in an update (they refuse the whole update if anything else is in it,
@@ -447,6 +453,8 @@ class Server:
                 except (OSError, ValueError, KeyError) as e:
                     log(f"couldn't load project in {f}: {e}")
         self.next_conn = 0
+        self.auth_fails = {}       # address -> times of wrong codes (guessing protection)
+        self.preauth = {}          # address -> connections still proving a code
         self.joins = {}            # (project, name) -> times connected since the server started
         self.discord = None        # the Discord bot (set up on the dashboard)
         self.started = time.time()
@@ -551,6 +559,16 @@ class Server:
             + (" + the server (restarting into it)" if server_new else ""))
         return {"version": ver, "files": len(data), "server": bool(server_new)}
 
+    def update_offer(self, p, peer):
+        """An update offer, signed for this connection with the project's and the server's secret
+        (clients that know the server code check the second one)."""
+        cn = getattr(peer, "cnonce", "")
+        return {"type": "update_available", "version": self.client_version, "build": self.build,
+                "from": self.name, "files": self.manifest,
+                "sig": rb.update_sig(p.password, cn, self.client_version, self.build, self.manifest),
+                "sig_server": rb.update_sig(self.admin_key.encode(), cn, self.client_version, self.build,
+                                            self.manifest)}
+
     async def offer_update_to_all(self):
         """Tell everyone connected that a newer ReaSync is here (each person still says yes first)."""
         n = 0
@@ -559,8 +577,7 @@ class Server:
                 v = getattr(peer, "version", "0")
                 if version_tuple(self.client_version) > version_tuple(v) and peer.name.lower() != "launcher":
                     n += 1
-                    asyncio.ensure_future(peer.send({"type": "update_available", "version": self.client_version,
-                                                     "build": self.build, "from": self.name, "files": self.manifest}))
+                    asyncio.ensure_future(peer.send(self.update_offer(p, peer)))
         if n:
             log(f"offered ReaSync {self.client_version} to {n} connected person(s)")
         return n
@@ -669,22 +686,68 @@ class Server:
             raise ConnectionError("connection closed")
         return json.loads(line)
 
+    # ----- guessing protection -----
+    def auth_blocked(self, ip) -> bool:
+        now = time.monotonic()
+        fails = [t for t in self.auth_fails.get(ip, ()) if now - t < AUTH_FAIL_WINDOW]
+        if fails:
+            self.auth_fails[ip] = fails
+        else:
+            self.auth_fails.pop(ip, None)
+        return len(fails) >= AUTH_FAIL_MAX
+
+    def auth_failed(self, ip, n=1):
+        self.auth_fails.setdefault(ip, []).extend([time.monotonic()] * n)
+        if len(self.auth_fails) > 10000:   # (keep memory bounded under a flood of addresses)
+            for k in list(self.auth_fails)[:5000]:
+                self.auth_fails.pop(k, None)
+        if self.auth_blocked(ip):
+            log(f"{ip} got {AUTH_FAIL_MAX} codes wrong - refusing it for a while")
+
     # ----- connections -----
     async def on_client(self, reader, writer):
         addr = writer.get_extra_info("peername")
+        ip = (addr or ("?",))[0]
+        if self.auth_blocked(ip) or self.preauth.get(ip, 0) >= PREAUTH_PER_IP:
+            try:
+                await asyncio.sleep(1)
+                await self.send_raw(writer, {"type": "error",
+                                             "error": "too many wrong codes from your address - try again in 10 minutes"})
+            except (ConnectionError, OSError):
+                pass
+            writer.close()
+            return
+        self.preauth[ip] = self.preauth.get(ip, 0) + 1
+        try:
+            reader._limit = PREAUTH_LIMIT   # (asyncio has no public setter; restored once a code is proved)
+            ok = await self.authenticate(reader, writer, addr, ip)
+        finally:
+            self.preauth[ip] -= 1
+            if self.preauth[ip] <= 0:
+                self.preauth.pop(ip, None)
+        if ok:
+            reader._limit = LINE_LIMIT
+            await self.run_session(*ok)
+
+    async def authenticate(self, reader, writer, addr, ip):
+        """The challenge/response. Returns run_session's arguments for a project member, else None."""
         try:
             nonce = secrets.token_hex(16)
             await self.send_raw(writer, {"type": "challenge", "nonce": nonce, "proto": PROTO, "name": self.name,
                                          "server": True})
             hello = await self.recv_raw(reader)
+            if not isinstance(hello, dict):
+                raise ValueError("not a hello")
             if hello.get("type") == "admin":
                 await self.admin(reader, writer, hello, nonce)
-                return
+                return None
             if hello.get("type") != "hello" or hello.get("proto") != PROTO:
                 await self.send_raw(writer, {"type": "error", "error": "different ReaSync version - update your client"})
                 raise ConnectionError("protocol mismatch")
             p = self.projects.get(hello.get("project"))
             if p is None or not hmac.compare_digest(str(hello.get("mac", "")), self.mac(p.password, nonce)):
+                self.auth_failed(ip)
+                await asyncio.sleep(0.5)
                 await self.send_raw(writer, {"type": "error", "error": "wrong password"})  # unknown project looks the same
                 raise ConnectionError(f"bad project code from {addr}")
             self.next_conn += 1
@@ -706,15 +769,16 @@ class Server:
         except (ConnectionError, OSError, asyncio.TimeoutError, ValueError) as e:
             log("rejected", addr, "-", e)
             writer.close()
-            return
+            return None
         sock = writer.get_extra_info("socket")
         if sock is not None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        await self.run_session(p, reader, writer, name, cid, hello)
+        return p, reader, writer, name, cid, hello
 
     async def admin(self, reader, writer, hello, nonce):
         """The launcher's 'New project': anyone with the server code may create one."""
         if not hmac.compare_digest(str(hello.get("key_mac", "")), self.mac(self.admin_key.encode(), nonce)):
+            self.auth_failed((writer.get_extra_info("peername") or ("?",))[0])
             await self.send_raw(writer, {"type": "error", "error": "wrong server code"})
             log("rejected a request with a wrong server code from", writer.get_extra_info("peername"))
             await asyncio.sleep(1)   # slow down guessing
@@ -744,12 +808,16 @@ class Server:
             everyone = set()
             for p in self.projects.values():
                 everyone.update(n.lower() for n in p.online())
-            out = {}
+            out, wrong = {}, 0
             for q in list(hello.get("projects") or [])[:500]:
                 p = self.projects.get(q.get("id")) if isinstance(q, dict) else None
                 if p and hmac.compare_digest(str(q.get("mac", "")), self.mac(p.password, nonce)):
                     on = p.online()
                     out[str(p.id)] = {"online": len(on), "names": on, "total": len(p.members()), "name": p.name}
+                elif p:
+                    wrong += 1     # (each one is a guess at that project's code)
+            if wrong:
+                self.auth_failed((writer.get_extra_info("peername") or ("?",))[0], wrong)
             await self.send_raw(writer, {"type": "presence", "online": len(everyone), "projects": out})
         elif hello.get("action") in ("update_info", "update_get") and hello.get("cnonce"):
             # the launcher's own updates: prove we're the real server first (we know the server secret)
@@ -758,7 +826,9 @@ class Server:
             knows = {str(n) for n in knows} if isinstance(knows, list) else LEGACY_LAUNCHER_FILES
             files = [f for f in self.manifest if f["name"] in knows]   # only what that launcher accepts
             head = {"type": "update_info", "proof": proof, "version": self.client_version, "build": self.build,
-                    "files": files}
+                    "files": files,
+                    "sig": rb.update_sig(self.admin_key.encode(), str(hello["cnonce"]), self.client_version,
+                                         self.build, files)}
             await self.send_raw(writer, head)
             if hello["action"] == "update_get":
                 for f in files:
@@ -793,6 +863,7 @@ class Server:
         self.joins[key] = self.joins.get(key, 0) + 1
         peer.joins = self.joins[key]
         peer.version, peer.incomplete, peer.build = str(hello.get("version") or "0"), bool(hello.get("incomplete")), hello.get("build")
+        peer.cnonce = str(hello.get("cnonce") or "")[:64]
         p.peers[cid] = peer
         p.add_member(name)
         log(f"[{p.name}] {name} joined ({len(p.peers)} in the project)")
@@ -801,8 +872,7 @@ class Server:
                      or (version_tuple(self.client_version) == version_tuple(hello.get("version", "0"))
                          and hello.get("incomplete")))):
             log(f"[{p.name}] {name} runs ReaSync {hello.get('version', '?')}; offering {self.client_version}")
-            asyncio.ensure_future(peer.send({"type": "update_available", "version": self.client_version,
-                                             "build": self.build, "from": self.name, "files": self.manifest}))
+            asyncio.ensure_future(peer.send(self.update_offer(p, peer)))
         tasks = [asyncio.ensure_future(self.ping_loop(peer)), asyncio.ensure_future(self.ops_sender(peer)),
                  asyncio.ensure_future(self.file_sender(peer))]
         try:
@@ -957,7 +1027,12 @@ class Server:
             except (KeyError, TypeError, ValueError):
                 pass
         elif t == "file_offer":
-            fid, size, digest = msg["id"], int(msg["size"]), msg.get("sha1", "")
+            fid, size, digest = msg["id"], int(msg["size"]), str(msg.get("sha1", ""))
+            problem = rb.receive_problem(p.media, size, len(peer.incoming), MAX_MEDIA_FILE, MIN_FREE_DISK, MAX_INCOMING)
+            if problem:
+                log(f"[{p.name}] not taking {str(msg.get('name', 'a file'))[:80]} from {peer.name}: {problem}")
+                await peer.send({"type": "file_reply", "id": fid, "want": False})
+                return
             local, have = await asyncio.get_running_loop().run_in_executor(
                 None, p.pick_local_name, msg.get("name", "file"), size, digest)
             peer.recv_paths[msg["path"]] = str(local)
@@ -978,6 +1053,12 @@ class Server:
             inc = peer.incoming.get(msg.get("id"))
             if inc:
                 data = base64.b64decode(msg["data"])
+                if inc["done"] + len(data) > inc["size"]:   # more than they said: stop it
+                    peer.incoming.pop(msg.get("id"), None)
+                    inc["fh"].close()
+                    inc["part"].unlink(missing_ok=True)
+                    log(f"[{p.name}] {peer.name} sent more of {inc['final'].name} than its size - dropped it")
+                    return
                 inc["fh"].write(data)
                 inc["h"].update(data)
                 inc["done"] += len(data)

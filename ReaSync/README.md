@@ -121,6 +121,8 @@ ReaSync opens **three windows**, all **docked by default** at the bottom next to
 
 Closed one by accident? The **Chat & progress** and **Rehearsal** buttons in the main window bring it back. REAPER's timeline and transport also turn red while you're live, so you can always tell a live session from working alone.
 
+**Closing REAPER ends your session.** About 15 seconds after REAPER closes (or crashes), ReaSync leaves the project, and the others see you go offline. Your work is already on the server. To continue, open the project from the launcher again.
+
 ### What syncs
 
 | Always | Only in **Mixing mode** | Each person's own |
@@ -218,10 +220,12 @@ While you're in a project, your Discord shows *Playing ReaSync Â· In Hound Dog Â
 ## 4. Security
 
 - The server code holds the server's address and a secret. Without it, you can't create projects.
-- Without a project's code, you can't join that project or even see that it exists. Wrong codes are refused and logged.
+- Without a project's code, you can't join that project or even see that it exists. Wrong codes are refused and logged. After 20 wrong codes in 10 minutes from one internet address, the server refuses that address for 10 minutes, so codes can't be guessed.
 - The server says who sent each edit and each chat message, so nobody can post under someone else's name.
-- Updates are only accepted from a server that proves it knows your project code. They're never older than what you have, and they only contain ReaSync's own files.
+- Updates are only accepted from a server that proves it knows your server code (or project code), and the list of files is signed for your connection, so nobody on the network in between can swap in other files. They're never older than what you have, they only contain ReaSync's own files, and you approve each one.
+- Only files inside the session folder are ever sent or received. A single file can be at most 16 GB, and nothing is received when it would leave less than 2 GB free on the disk.
 - The dashboard needs a password and is opened to your home network only.
+- **Not encrypted:** edits, chat and audio travel unencrypted between your PC and the server. Codes are never sent (only proofs of them), but someone who can watch your network traffic could see or change what's in a session. If that matters to you, run the server on a VPN such as Tailscale or WireGuard.
 
 ---
 

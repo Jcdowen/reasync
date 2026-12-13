@@ -189,6 +189,8 @@ def _update_request(cfg, action):
         want = hmac.new(sc[2].encode(), ("host:" + cnonce).encode(), hashlib.sha256).hexdigest()
         if head.get("type") != "update_info" or not hmac.compare_digest(str(head.get("proof", "")), want):
             raise ConnectionError("the server couldn't prove it's your server - not updating from it")
+        if not rb.update_sig_ok(sc[2].encode(), cnonce, head):
+            raise ConnectionError("the update list from the server wasn't signed - not updating from it")
         if action == "update_info":
             return head, None
         files = {}
