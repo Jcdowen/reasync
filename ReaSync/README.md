@@ -231,7 +231,7 @@ While you're in a project, your Discord shows *Playing ReaSync Â· In Hound Dog Â
 
 ## 5. Updates
 
-To update, **drag the new `ReaSync-x.y.z.zip` onto the web dashboard** (the *Update ReaSync* box), or click the box and choose the file. The server:
+Every ReaSync version is published as a release on GitHub (https://github.com/Jcdowen/reasync/releases). To update, **drag that release's `ReaSync-x.y.z.zip` onto the web dashboard** (the *Update ReaSync* box), or click the box and choose the file. The server:
 - checks it: only a higher version, the versions inside must match, the Python files must be valid, and only ReaSync's own file names are taken (nothing else in the zip is written anywhere);
 - installs it, restarts itself on the new version (if the zip has the server files), and offers it at once to everyone connected.
 
@@ -241,7 +241,7 @@ People get updates in two places:
 - **The launcher window:** *Update available: ReaSync 1.x* with an **Update now** button. It checks when it opens, every 10 minutes, and when you click **Check for updates**. This works even if ReaSync in REAPER can't start. If ReaSync is running in REAPER, it restarts on the new version and your project stays open.
 - **The ReaSync window in REAPER:** **Update & restart**.
 
-Updates only ever go to a higher version number. The launcher only accepts them from a server that proves it knows your server code's secret, and only ReaSync's own files, each checked. Old files are kept in `.reasync_backup`. In Program Files, Windows asks for permission.
+**The files always come from GitHub, never from the server.** The server only tells everyone which version it's on (signed, so nobody in between can change it). Each PC then downloads that version's official release from GitHub over HTTPS, takes only ReaSync's own files out of it, and checks that it really is that version. So publish the GitHub release *before* you drop the zip on the dashboard. Updates only ever go to a higher version number. Old files are kept in `.reasync_backup`. In Program Files, Windows asks for permission.
 
 ---
 

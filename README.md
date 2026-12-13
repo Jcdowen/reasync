@@ -16,7 +16,7 @@ Live multi-user sync of REAPER projects between friends over the internet. Every
 - **Launcher (Windows):** a project list with online counts, join/new/import, settings and in-window updates.
 - **Dashboard:** server stats, live connections with latency graphs, project management and one-drop updates.
 - **Discord:** a forum post per project, request-to-join with approve/deny, and Rich Presence.
-- **Updates:** drop a release zip on the dashboard. The server updates itself and offers the new version to everyone.
+- **Updates:** drop a release zip on the dashboard. The server updates itself and offers that version to everyone; each PC downloads it from this repository's GitHub release, never from the server.
 
 The full user manual is [`ReaSync/README.md`](ReaSync/README.md).
 
@@ -48,7 +48,7 @@ Requirements: REAPER, and Python 3 (the setup offers to install it). Everything 
 |---|---|
 | `ReaSync/` | Exactly what ships: the REAPER script (`ReaSync.lua`), panels, bridge, launcher, server, dashboard, Discord bot and the server installer. |
 | `test/` | Tests that run on Linux with no REAPER. `e2e.py` loads the Lua script into real Lua 5.4 states against a mock REAPER, with real bridge and server processes. |
-| `tools/` | `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`. |
+| `tools/` | `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`, and `make_logo.py` (draws the logo). |
 
 ## Development
 
@@ -64,5 +64,5 @@ Release:
 2. Run the embed tools.
 3. `sh test/run_all.sh`
 4. `python3 tools/package.py` writes `dist/ReaSync-X.Y.Z.zip` and `dist/ReaSync-X.Y.Z-client.zip`.
-5. Tag `vX.Y.Z` and attach both zips to a GitHub release.
+5. Tag `vX.Y.Z` and attach both zips to a GitHub release. PCs download updates from here, so the release must exist (and the repository must be public) before the next step.
 6. Drag the full zip onto the dashboard's Update box.

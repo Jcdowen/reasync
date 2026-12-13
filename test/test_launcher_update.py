@@ -1,7 +1,7 @@
 import os as _os, ctypes.util as _cu
 REPO = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))   # the repository
 APP = REPO + "/ReaSync"                                                  # what ships
-"""The launcher updates ReaSync itself, from the server (checked, verified, never older)."""
+"""The launcher updates ReaSync itself: the server names the version, the files come from its GitHub release."""
 import json, os, shutil, socket, subprocess, sys, threading, time
 ROOT = "/tmp/lupd"; NEW = APP
 shutil.rmtree(ROOT, ignore_errors=True); os.makedirs(ROOT)
@@ -17,6 +17,16 @@ scode = subprocess.run(S + ["code"], capture_output=True, text=True).stdout.stri
 cl = f"{ROOT}/server/client"; shutil.copytree(NEW, cl, ignore=shutil.ignore_patterns("__pycache__", "server", "windows"))
 for fn, a in (("reasync_bridge.py", f'VERSION = "{rb.VERSION}"'), ("ReaSync.lua", f'local VERSION = "{rb.VERSION}"')):
     t = open(f"{cl}/{fn}").read(); assert a in t; open(f"{cl}/{fn}", "w").write(t.replace(a, a.replace(rb.VERSION, "9.9")))
+# ...whose files come from the GitHub release of that version: here, a local copy of the release zip
+import zipfile, pathlib
+os.makedirs(f"{ROOT}/releases")
+def release(version, folder):
+    with zipfile.ZipFile(f"{ROOT}/releases/ReaSync-{version}-client.zip", "w") as z:
+        for fn in sorted(os.listdir(folder)):
+            if os.path.isfile(f"{folder}/{fn}"):
+                z.write(f"{folder}/{fn}", "ReaSync/" + fn)
+release("9.9", cl)
+os.environ["REASYNC_UPDATE_URL"] = pathlib.Path(f"{ROOT}/releases").resolve().as_uri() + "/ReaSync-{version}-client.zip"
 srv = subprocess.Popen(S + ["run", "--no-upnp", "--web-port", "0"], stdout=open(f"{ROOT}/server.log", "w"), stderr=subprocess.STDOUT)
 time.sleep(1)
 try:
@@ -75,6 +85,25 @@ except Exception as e:
     except ConnectionError as e:
         refused = "prove" in str(e)
     check("LU4. an impostor server (doesn't know the secret) is refused", refused)
+    # the release must really be the version the server named
+    shutil.copy(f"{ROOT}/releases/ReaSync-9.9-client.zip", f"{ROOT}/releases/ReaSync-9.8-client.zip")
+    try:
+        rb.fetch_release("9.8"); wrong = False
+    except ValueError as e:
+        wrong = "isn't ReaSync 9.8" in str(e)
+    check("LU9. a release zip holding another version is refused", wrong)
+    try:
+        rb.update_url("9.9/../../evil"); odd = False
+    except ValueError:
+        odd = True
+    check("LU10. a version that isn't just numbers never becomes a download address", odd)
+    check("LU11. by default updates come from the GitHub release over HTTPS",
+          rb.UPDATE_URL.startswith("https://github.com/") and "{version}" in rb.UPDATE_URL)
+    try:
+        rb.fetch_release("7.7"); missing = False
+    except ConnectionError as e:
+        missing = True
+    check("LU12. a version with no release can't be installed", missing)
     # never older
     info_same = LA.check_update(dict(cfg)) if False else None
     for fn in ("reasync_bridge.py",):

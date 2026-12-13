@@ -10,7 +10,8 @@ ReaSync is made for a group of people who know each other and share a server.
 
 | Who | What they can do |
 |---|---|
-| Whoever runs the server | Everything. They see every project, its audio and chat, and they decide which ReaSync version is offered to everyone. |
+| Whoever runs the server | Everything in their projects: they see every project, its audio and chat. They choose which official ReaSync release is offered, but can't supply the files. |
+| Whoever publishes the GitHub releases | The code everyone runs. |
 | Anyone with the **server code** | Create projects on that server, and see how many people are online. |
 | Anyone with a **project code** | Join that project and change it like any other member: edit, delete, send audio files, chat. Each person's changes can be undone per track. |
 | Anyone else | Nothing. Wrong codes are refused, logged, and limited to 20 per internet address every 10 minutes. |
@@ -18,7 +19,7 @@ ReaSync is made for a group of people who know each other and share a server.
 ## What's protected
 
 - **Codes never cross the network.** Clients and the server prove they know a code with HMAC-SHA256 challenge/response.
-- **Updates can't be swapped.** The server proves it knows the server code, and the update's file list (with SHA-256 checksums) is signed for that one connection. Updates are only ever to a higher version, only ReaSync's own files (`UPDATE_FILES`), and each person approves them.
+- **Update files come from GitHub, not the server.** The server only names the version it's on, signed for that one connection with the server code's secret. Each PC downloads that version's release zip from `github.com/Jcdowen/reasync` over HTTPS, takes only ReaSync's own files (`UPDATE_FILES`), and checks that the version inside matches. Updates are only ever to a higher version, and each person approves them. A server can't hand anyone code; at most it can offer a newer official release. (PCs on 1.3.5 or older still get one last update from the server.)
 - **Files stay in the session folder.** ReaSync only sends and receives files inside the session folder, with symlinks resolved. Uploaded project zips are checked for unsafe paths, and programs and scripts in them are never unpacked.
 - **Disks can't be filled.** A single file can be at most 16 GB. Nothing is received when it would leave less than 2 GB free, or when one person already has 16 files on the way.
 - **Before a code is proved,** the server accepts messages of at most 1 MB and 10 connections per address.

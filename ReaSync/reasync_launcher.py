@@ -221,19 +221,12 @@ def check_update(cfg):
 
 
 def download_update(cfg):
-    """Fetch and check every file: only ReaSync's own files, each matching the list the server proved."""
-    info, files = _update_request(cfg, "update_get")
+    """The server (which proved it's ours, and signed its answer) says which version is current; the files
+    themselves come from that version's GitHub release, never from the server."""
+    info, _ = _update_request(cfg, "update_info")
     if rb.version_tuple(info.get("version")) < rb.version_tuple(rb.VERSION):
         raise ConnectionError("the server has an older ReaSync - not going back")
-    want = {m["name"]: m for m in info.get("files", [])}
-    if set(files) != set(want):
-        raise ConnectionError("some files didn't arrive")
-    # anything this version doesn't know is left out (never a reason to refuse the whole update):
-    # the new version knows it, notices it's missing, and fetches it straight after
-    files = {n: d for n, d in files.items() if n in rb.UPDATE_FILES and "/" not in n and "\\" not in n}
-    for name, data in files.items():
-        if hashlib.sha256(data).hexdigest() != want[name]["sha256"]:
-            raise ConnectionError(f"{name} didn't arrive intact")
+    files = rb.fetch_release(info.get("version"))
     return info["version"], files
 
 

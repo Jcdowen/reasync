@@ -19,7 +19,7 @@
 local r = reaper
 local K = {}   -- constants
 local open_panel
-local VERSION = "1.3.5"   -- must match reasync_bridge.py
+local VERSION = "1.3.6"   -- must match reasync_bridge.py
 
 ---------------------------------------------------------------------------
 -- Paths (must match the bridge's --dir; default is <REAPER resource>/ReaSync)

@@ -24,6 +24,8 @@ import argparse
 import asyncio
 import base64
 import hashlib
+import io
+import re
 import zipfile
 import hmac
 import ipaddress
@@ -43,7 +45,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.3.5"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.3.6"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 
@@ -525,6 +527,57 @@ UPDATE_FILES = ["ReaSync.lua", "reasync_bridge.py", "reasync_launcher.py",
                 "ReaSync - Redo my last change.lua", "ReaSync.bat", "README.md",
                 "reasync_panel.lua", "ReaSync - Chat & progress.lua", "ReaSync - Rehearsal.lua",
                 "reasync_logo.png", "reasync.ico", "reasync_discord.py"]
+
+
+# Where updates come from: the official GitHub release of the version the server names. The server
+# only says which version; the files always come from GitHub over HTTPS, never from the server.
+UPDATE_REPO = "Jcdowen/reasync"
+UPDATE_URL = "https://github.com/{repo}/releases/download/v{version}/ReaSync-{version}-client.zip"
+MAX_UPDATE_DOWNLOAD = 64 * 1024 * 1024
+
+
+def update_url(version) -> str:
+    v = str(version or "")
+    if not re.fullmatch(r"\d{1,4}(\.\d{1,4}){1,3}", v):   # (it goes into a URL: numbers and dots only)
+        raise ValueError(f"not a version number: {v[:20]!r}")
+    return (os.environ.get("REASYNC_UPDATE_URL") or UPDATE_URL).format(repo=UPDATE_REPO, version=v)
+
+
+def fetch_release(version, wanted=None) -> dict:
+    """Download ReaSync <version>'s client zip from its GitHub release and return {name: bytes} for
+    ReaSync's own files in it (UPDATE_FILES), after checking it really is that version."""
+    wanted = set(UPDATE_FILES if wanted is None else wanted)
+    url = update_url(version)
+    official = not os.environ.get("REASYNC_UPDATE_URL")   # (tests point it at a local copy)
+    if official and not url.startswith("https://"):
+        raise ValueError("updates only come over HTTPS")
+    req = urllib.request.Request(url, headers={"User-Agent": f"ReaSync/{VERSION} updater"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            if official and not r.geturl().startswith("https://"):
+                raise ValueError("GitHub redirected the download away from HTTPS")
+            data = r.read(MAX_UPDATE_DOWNLOAD + 1)
+    except urllib.error.HTTPError as e:
+        raise ConnectionError(f"GitHub has no ReaSync {version} release ({e.code})" if e.code == 404
+                              else f"GitHub said {e.code}") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise ConnectionError(f"couldn't reach GitHub: {getattr(e, 'reason', e)}") from None
+    if len(data) > MAX_UPDATE_DOWNLOAD:
+        raise ValueError("the download is too big")
+    try:
+        z = zipfile.ZipFile(io.BytesIO(data))
+        files = {}
+        for info in z.infolist():
+            name = info.filename[len("ReaSync/"):] if info.filename.startswith("ReaSync/") else None
+            if name in wanted and info.file_size <= 32 * 1024 * 1024:
+                files[name] = z.read(info)
+    except zipfile.BadZipFile:
+        raise ValueError("the download isn't a ReaSync release zip") from None
+    bridge = files.get("reasync_bridge.py", b"").decode("utf-8", "replace")
+    m = re.search(r'^VERSION = "([^"]+)"', bridge, re.M)
+    if not m or m.group(1) != str(version):
+        raise ValueError(f"the GitHub download isn't ReaSync {version}")
+    return files
 
 
 def install_dir() -> Path:
@@ -1358,12 +1411,29 @@ class Bridge:
                     continue
 
     def start_update(self):
-        if self.update and self.update.get("state") in ("available", "failed") and "host" in self.peers:
+        if self.update and self.update.get("state") in ("available", "failed"):
             self.update.update(state="downloading", progress=0)
             self.update_files = {}
-            log(f"downloading ReaSync {self.update['version']} from {self.update['from']}...")
-            asyncio.ensure_future(self.peers["host"].send({"type": "update_request"}))
+            log(f"downloading ReaSync {self.update['version']} from GitHub ({update_url(self.update['version'])})...")
+            asyncio.ensure_future(self.download_update())
             self.write_status()
+
+    async def download_update(self):
+        """The server only said which version: the files come from that version's GitHub release."""
+        up = self.update
+        try:
+            files = await asyncio.get_running_loop().run_in_executor(None, fetch_release, up["version"])
+        except (ConnectionError, ValueError, OSError) as e:
+            up["state"], up["error"] = "failed", f"couldn't download ReaSync {up['version']} from GitHub: {e}"
+            log(up["error"])
+            self.write_status()
+            return
+        if up is not self.update or up.get("state") != "downloading":
+            return
+        self.update_files = files
+        up["manifest"] = [{"name": n, "size": len(d), "sha256": sha256_bytes(d)} for n, d in files.items()]
+        up["progress"] = 100
+        self.install_update()
 
     def install_update(self):
         up = self.update
@@ -1634,6 +1704,8 @@ class Bridge:
                 log("the host offered an update, but it couldn't prove it knows the pairing code - ignored")
             elif not signed:
                 log("an update offer arrived without a valid signature from the server - ignored")
+            elif not re.fullmatch(r"\d{1,4}(\.\d{1,4}){1,3}", str(msg.get("version") or "")):
+                log("an update offer named an odd version - ignored")
             elif (version_tuple(msg.get("version")) < version_tuple(VERSION) or
                   (version_tuple(msg.get("version")) == version_tuple(VERSION) and not self.files_missing())):
                 log(f"the server has ReaSync {msg.get('version')} - not newer than mine ({VERSION}), keeping mine")
@@ -1642,7 +1714,7 @@ class Bridge:
                 self.update = {"state": "available", "version": msg.get("version"), "build": msg.get("build"),
                                "from": msg.get("from") or peer.name, "manifest": files}
                 if MIGRATING:   # moving from 0.3: finish installing the full set of files (launcher etc.)
-                    log(f"getting the rest of ReaSync {msg.get('version')} from the server")
+                    log(f"getting the rest of ReaSync {msg.get('version')} from GitHub")
                     self.start_update()
                 else:
                     log(f"update available from {self.update['from']}: ReaSync {msg.get('version')} - "
@@ -1656,19 +1728,7 @@ class Bridge:
                                  "data": base64.b64encode(data).decode("ascii")})
             await peer.send({"type": "update_done"})
             log(f"sent ReaSync {VERSION} to {peer.name}")
-        elif t == "update_file" and self.role == "join":
-            up = self.update
-            want = {f["name"]: f for f in (up or {}).get("manifest", [])}
-            name = msg.get("name")
-            if up and up.get("state") == "downloading" and name in want:
-                data = base64.b64decode(msg.get("data", ""))
-                if sha256_bytes(data) == want[name]["sha256"]:
-                    self.update_files[name] = data
-                    up["progress"] = int(100 * len(self.update_files) / max(1, len(want)))
-                else:
-                    up["state"], up["error"] = "failed", f"{name} didn't match its checksum"
-        elif t == "update_done" and self.role == "join":
-            self.install_update()
+        # ("update_file"/"update_done" from a server are ignored: update files only come from GitHub)
         elif t == "import_offer" and self.role == "join" and getattr(self.args, "project", None) is not None:
             # a new project someone uploaded as a .zip: we're the first to open it, so we unpack and upload it
             problem = receive_problem(self.dir, int(msg.get("size", 0)), 0, max_size=8 * 1024 ** 3)

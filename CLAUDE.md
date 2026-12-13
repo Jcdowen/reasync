@@ -40,7 +40,8 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   - `reasync_migrate.py`, `ReaSync - move 0.3 users.bat`: one-off migration from the old 0.3 host.
 - `test/`: everything runs here on Linux with no REAPER. `e2e.py` loads ReaSync.lua into real Lua 5.4
   states (via ctypes) against `mock_reaper.lua`, with real bridge and server processes.
-- `tools/`: `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`.
+- `tools/`: `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`, `make_logo.py` (draws the logo and
+  writes every copy of it: PNG, .ico, dashboard, Discord; run `embed.py` after it).
 
 ## Rules that must not break
 - **Security:** only files inside the session folder are ever sent or received. Updates only ever go to
@@ -48,7 +49,9 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   files). Only names in `UPDATE_FILES` are written. The server must prove it knows the server-code
   secret before a client accepts an update, and the update offer (version, build, file list with sha256) is
   signed for that connection with `update_sig` (`sig_server` with the server secret, `sig` with the project
-  secret); clients refuse unsigned offers. Users approve updates. Wrong codes are throttled per address
+  secret); clients refuse unsigned offers. Since 1.3.6 clients take only the version from the server
+  and download the files from the GitHub release (`fetch_release`); the server still serves files
+  for clients on 1.3.5 and older. Tests set `REASYNC_UPDATE_URL` to a local release zip. Users approve updates. Wrong codes are throttled per address
   (`AUTH_FAIL_MAX`), pre-auth lines are capped (`PREAUTH_LIMIT`), received files are capped
   (`receive_problem`). Codes never appear in Discord
   channels. The Discord bot token stays on the server.
@@ -81,6 +84,8 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   4. `python3 tools/package.py` writes `dist/ReaSync-X.Y.Z.zip` and `-client.zip`.
   5. Commit, push, and publish a GitHub release (`Jcdowen/reasync`) tagged `vX.Y.Z` with
      both zips attached: `gh release create vX.Y.Z dist/ReaSync-X.Y.Z.zip dist/ReaSync-X.Y.Z-client.zip`.
+     This must come before step 6: clients (1.3.6+) download update files from this release
+     (`fetch_release`, `UPDATE_URL`), so a missing release means nobody can update.
   6. The user drags the full zip onto the dashboard's Update box. The server updates itself and offers
      the new version to everyone.
   7. The client zip is for setting up a new PC: unzip it and run `ReaSync Setup.bat`.

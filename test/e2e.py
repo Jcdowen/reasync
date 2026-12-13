@@ -77,6 +77,14 @@ for fn, a_, b_ in (("ReaSync.lua", f'local VERSION = "{CUR}"', 'local VERSION = 
                    ("reasync_bridge.py", f'VERSION = "{CUR}"', 'VERSION = "0.9"')):
     src = open(f"{BOBDIR}/{fn}").read(); assert a_ in src
     open(f"{BOBDIR}/{fn}", "w").write(src.replace(a_, b_))
+# updates come from the GitHub release of the server's version: here, a local copy of that release zip
+import pathlib as _pl, zipfile as _zf
+REL = f"{ROOT}/releases"; os.makedirs(REL)
+with _zf.ZipFile(f"{REL}/ReaSync-{CUR}-client.zip", "w") as _z:
+    for _fn in sorted(os.listdir(APP)):
+        if os.path.isfile(f"{APP}/{_fn}"):
+            _z.write(f"{APP}/{_fn}", "ReaSync/" + _fn)
+os.environ["REASYNC_UPDATE_URL"] = _pl.Path(REL).resolve().as_uri() + "/ReaSync-{version}-client.zip"
 A, B, C = Reaper("Alice"), Reaper("Bob", script=f"{BOBDIR}/ReaSync.lua"), Reaper("Carol")
 B.run("M.DPI = 2")
 B.run("function reaper.SNM_AddTCPFXParm(tr, fx, p) local f = tr.fx and tr.fx[fx + 1]; if f then f.tcp = true end return true end")  # Bob has SWS
@@ -158,7 +166,7 @@ try:
     ticks(9)
     same_files = all(open(f"{BOBDIR}/{f}", "rb").read() == open(f"{APP}/{f}", "rb").read()
                      for f in ("ReaSync.lua", "reasync_bridge.py", "README.md"))
-    check("UP2. after accepting, Bob's files are exactly the server's", same_files)
+    check("UP2. after accepting, Bob's files are exactly the release's (from GitHub, not the server)", same_files)
     check("UP2. ...the old files are kept as a backup", os.path.exists(f"{BOBDIR}/.reasync_backup/ReaSync.lua")
           and 'VERSION = "0.9"' in open(f"{BOBDIR}/.reasync_backup/reasync_bridge.py").read())
     check("UP3. Bob's ReaSync restarted itself on the new version", B.run("return REASYNC_TEST.state().version") == CUR,

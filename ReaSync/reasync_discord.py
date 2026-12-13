@@ -297,7 +297,11 @@ class DiscordBot:
         one, otherwise the icon, from Discord's own image server."""
         uri = "data:image/png;base64," + "".join(LOGO_PNG_B64)
         icon, self.picture_note = me.get("icon"), ""
-        if not icon:
+        # replace a logo ReaSync set itself once the ReaSync logo changes (servers from before 1.3.6
+        # didn't record it: the icon they find was set by ReaSync, so it's replaced once too)
+        logo = hashlib.sha256("".join(LOGO_PNG_B64).encode()).hexdigest()[:16]
+        renew = self.cfg.get("logo") != logo
+        if not icon or renew:
             code, res = await self.rest("PATCH", "/applications/@me", {"icon": uri})
             if code == 200:
                 icon = (res or {}).get("icon")
@@ -307,11 +311,14 @@ class DiscordBot:
                 self.log("Discord: " + self.picture_note)
         bot = me.get("bot") or {}
         avatar = bot.get("avatar")
-        if not avatar:
+        if not avatar or renew:
             code, res = await self.rest("PATCH", "/users/@me", {"avatar": uri})
             if code == 200:
                 avatar = (res or {}).get("avatar")
                 self.log("Discord: set the bot's picture to the ReaSync logo")
+        if renew:
+            self.cfg["logo"] = logo
+            self.save()
         code, assets = await self.rest("GET", f"/oauth2/applications/{self.app_id}/assets")
         self.art = code == 200 and any(isinstance(a, dict) and a.get("name") == "reasync" for a in (assets or []))
         if self.art:
