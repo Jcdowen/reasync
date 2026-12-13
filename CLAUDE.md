@@ -1,0 +1,85 @@
+# ReaSync
+
+Live multi-user sync of REAPER projects between friends over the internet. Everyone keeps working in
+their own REAPER. Edits, audio files, mixes, chat and presence flow through a server the user runs on
+an Ubuntu box at home. Current version: see `VERSION` in `ReaSync/reasync_bridge.py`. The user-facing
+manual is `ReaSync/README.md`; keep it up to date with every change.
+
+## Layout
+- `ReaSync/`: exactly what ships (it's the folder inside the release zips).
+  - `ReaSync.lua`: the REAPER script, Lua 5.4, ~4,000 lines. It's the sync engine (snapshots and
+    diffs of tracks, items, FX and mix; per-person undo; rehearsal; one project at a time) plus the main
+    window (the docked control strip and the per-track comparison pop-up).
+  - `reasync_panel.lua`, `ReaSync - Chat & progress.lua`, `ReaSync - Rehearsal.lua`: separate docked
+    windows. REAPER allows one gfx window per script, so each is its own script. They talk to the engine
+    through files: the engine writes `ui_state.json`, panels drop commands in `ui_cmd/*.json`. They're
+    also *embedded* in ReaSync.lua (`K.EMBED`, made by `tools/embed.py`) because old updaters can't
+    deliver new files.
+  - `reasync_bridge.py`: one per PC, started by the launcher. It moves the Lua script's outbox/inbox
+    (JSON files) over TCP to the server, transfers files (only from the session folder), installs
+    updates and runs Discord Rich Presence. Protocol: newline-delimited JSON with an HMAC
+    challenge/response. Also has the code helpers (`make/parse_server_code`, `make/parse_project_code`)
+    and `UPDATE_FILES`, the whitelist of what updates may write.
+  - `reasync_launcher.py`: Windows tkinter app. Project list with online counts, join/new/import,
+    settings, Discord link, in-window updates, and the Program Files installer (the `SETUP_PS1` and
+    `UNINSTALL_PS1` strings are generated from `windows/*.ps1` by `tools/embed_launcher.py`).
+  - `reasync_server.py`: asyncio server. It holds the authoritative project state (per-track `trev`,
+    `shared_mix`, history, snapshots, media, chat) and handles the admin channel (new project, presence,
+    update_info/update_get, discord_link). It installs updates dropped on the dashboard (`/api/update`),
+    restarts into newer uploaded server code (`run_newest`, with a boot guard that falls back), and keeps
+    per-connection stats.
+  - `reasync_web.py`: the dashboard (port 8080, LAN only, password). Stats, connections, projects
+    (rename/delete-empty/hide from Discord), project upload, the Update ReaSync drop zone, and the Discord
+    setup.
+  - `reasync_discord.py`: a stdlib-only Discord bot (hand-written gateway websocket plus REST) running
+    inside the server. It keeps a forum post per project, handles Request to join → Approve/Deny →
+    Get my invite, `/link`, `/projects`, `/unlink`, and sets the app icon. Also holds `RichPresence`
+    (local IPC pipe) used by the bridge.
+  - `server/install_server.sh`: installs to /opt/reasync with data in /var/lib/reasync, plus a systemd
+    unit (sandboxed: it can only write /var/lib/reasync), the `reasync` CLI and ufw rules.
+  - `reasync_migrate.py`, `ReaSync - move 0.3 users.bat`: one-off migration from the old 0.3 host.
+- `test/`: everything runs here on Linux with no REAPER. `e2e.py` loads ReaSync.lua into real Lua 5.4
+  states (via ctypes) against `mock_reaper.lua`, with real bridge and server processes.
+- `tools/`: `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`.
+
+## Rules that must not break
+- **Security:** only files inside the session folder are ever sent or received. Updates only ever go to
+  a strictly higher version (the same version only when the client reports `incomplete`, i.e. missing
+  files). Only names in `UPDATE_FILES` are written. The server must prove it knows the server-code
+  secret before a client accepts an update, and users approve updates. Codes never appear in Discord
+  channels. The Discord bot token stays on the server.
+- **Old clients must keep working through an update.** Lessons learned:
+  - Launchers before 1.3.0 reject any update containing an unknown file, so the server sends them only
+    `LEGACY_LAUNCHER_FILES`.
+  - A new file must go into `UPDATE_FILES` *and* be handled when it's missing (`files_missing()` →
+    `incomplete` → second update).
+  - Something the server needs that an older server's dashboard-update wouldn't copy (`SERVER_FILES`)
+    can be found in `data/client` (see `load_discord`).
+  - Test the path from the previous release (`test/fixtures/ReaSync-1.2.8.zip` is used for this).
+- **ReaSync must not affect REAPER when not in a multi-user session.** Never rebind Ctrl+Z (an old
+  version did, and the launcher still removes that binding).
+- **Lua:** at most 200 locals in the main chunk, so new helpers go in the `K`, `U` and `timers` tables.
+  Globals are checked by `test/check_globals.sh`. Older REAPER needs `GetMediaSourceFileName(src, "")`.
+- **Only standard library:** Python on the server and clients, no pip installs.
+
+## Working on it
+- Run the tests: `sh test/run_all.sh`. It takes about 15 minutes; `python3 test/e2e.py` alone is most of
+  it. Each suite prints `N/M passed`. Needs `lua5.4` (liblua5.4.so and luac). The two dashboard browser
+  checks need node with Playwright and Chrome (`REASYNC_PLAYWRIGHT`, `REASYNC_CHROME`); the rest don't.
+  The Discord tests use a local mock of Discord's REST API, gateway and IPC.
+- After editing a panel script: `python3 tools/embed.py`. After editing `windows/*.ps1`:
+  `python3 tools/embed_launcher.py`.
+- **Release:**
+  1. `python3 tools/bump.py X.Y.Z`
+  2. Run the embed tools.
+  3. `sh test/run_all.sh`
+  4. `python3 tools/package.py` writes `dist/ReaSync-X.Y.Z.zip` and `-client.zip`.
+  5. Commit, push, and publish a GitHub release (`Jcdowen/reasync`) tagged `vX.Y.Z` with
+     both zips attached: `gh release create vX.Y.Z dist/ReaSync-X.Y.Z.zip dist/ReaSync-X.Y.Z-client.zip`.
+  6. The user drags the full zip onto the dashboard's Update box. The server updates itself and offers
+     the new version to everyone.
+  7. The client zip is for setting up a new PC: unzip it and run `ReaSync Setup.bat`.
+- Logs on Windows: `%APPDATA%\REAPER\ReaSync\logs` (bridge, launcher, ReaSync). Installed copy:
+  `C:\Program Files\ReaSync`. On the server: `journalctl -u reasync` and `/var/lib/reasync/logs`.
+
+Personal notes about the owner and their server live in `CLAUDE.local.md` (not committed).
