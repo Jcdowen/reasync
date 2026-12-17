@@ -735,25 +735,64 @@ class Server:
     def deleted_root(self):
         return self.data / "projects-deleted"
 
-    def new_project(self, name, by=""):
-        used = [int(d.name.split("-")[0]) for d in self.deleted_root().glob("*") if d.name.split("-")[0].isdigit()] \
-            if self.deleted_root().exists() else []
-        pid = max(list(self.projects) + used, default=0) + 1   # (a deleted project's number is never reused)
+    def deleted_ids(self):
+        root = self.deleted_root()
+        return {int(d.name.split("-")[0]) for d in root.glob("*") if d.name.split("-")[0].isdigit()} \
+            if root.exists() else set()
+
+    def new_project(self, name, by="", discord=True, owner=""):
+        """owner: the sha256 of a token only the launcher that made it has (it may delete the project)."""
+        pid = max(list(self.projects) + list(self.deleted_ids()), default=0) + 1   # (a deleted project's number is never reused)
         p = Project.create(self.root, pid, " ".join(name.split())[:80] or f"Project {pid}", by)
+        if owner or not discord:
+            if owner:
+                p.meta["owner"] = owner
+            if not discord:
+                p.meta["discord"] = False
+            atomic_write(p.folder / "project.json", json.dumps(p.meta, indent=1))
         self.projects[pid] = p
         log(f"new project #{pid} '{p.name}'" + (f" (by {by})" if by else ""))
         return p
 
-    def delete_project(self, p: Project, by=""):
-        """Only empty projects nobody is in (a mistake, say). Kept in projects-deleted, not erased."""
-        if p.peers:
-            raise ValueError("someone is in that project right now")
-        if not p.is_empty() or p.pending_import() or any(p.media.iterdir()):
-            raise ValueError("only empty projects can be deleted here")
+    def is_owner(self, p: Project, proof="", name="", nonce=""):
+        """Who made it: the launcher holding its owner token (projects from 1.4.3 on; it proves it like a
+        code, hmac(sha256(token), nonce), so the token never travels), or, for older ones, whoever has
+        its code and the name it was made under."""
+        own = p.meta.get("owner")
+        if own:
+            return bool(proof) and hmac.compare_digest(str(proof), self.mac(own.encode(), nonce))
+        made_by = " ".join(str(p.meta.get("created_by") or "").split()).lower()
+        return bool(made_by) and made_by not in ("web dashboard", "command line") and made_by == " ".join(str(name or "").split()).lower()
+
+    @staticmethod
+    def delete_check(p: Project, confirm=None):
+        """Raises ValueError unless this project may be deleted with this typed title."""
+        if not (p.is_empty() and not p.pending_import() and not any(p.media.iterdir())):
+            if " ".join(str(confirm or "").split()).lower() != " ".join(p.name.split()).lower():
+                raise ValueError(f"'{p.name}' has work in it - type its title to delete it")
+
+    def delete_project(self, p: Project, by="", confirm=None):
+        """Deleting from the dashboard (the admin) or by the person who made it. One with anything in it
+        needs its title typed (confirm). Anyone in it is disconnected. It's kept in projects-deleted, not
+        erased (put it back in projects/ and restart to undo)."""
+        self.delete_check(p, confirm)
         self.deleted_root().mkdir(parents=True, exist_ok=True)
         dest = self.deleted_root() / f"{p.id}-{time.strftime('%Y%m%d-%H%M%S')}"
+        p.save(force=True)
         p.folder.rename(dest)
+        p.folder, p.media, p.snapshots = dest, dest / "media", dest / "snapshots"   # (a late save lands there)
         self.projects.pop(p.id, None)
+        for peer in list(p.peers.values()):   # (they're told why, then disconnected)
+            msg = {"user": "ReaSync", "text": f"'{p.name}' was deleted from the server" + (f" by {by}" if by else ""),
+                   "t": time.time()}
+            try:
+                peer.writer.write((json.dumps({"type": "ops", "ops": [{"op": "chat", **msg}], "origin": None}) + "\n").encode())
+            except (OSError, AttributeError):
+                pass
+            try:
+                peer.writer.close()
+            except (OSError, AttributeError):
+                pass
         log(f"project #{p.id} '{p.name}' deleted" + (f" by {by}" if by else "") + f" (kept in {dest})")
 
     def rename_project(self, p: Project, name):
@@ -770,6 +809,33 @@ class Server:
         return hmac.new(key, nonce.encode(), hashlib.sha256).hexdigest()
 
     # ----- wire -----
+    @staticmethod
+    def backup_files(p: Project):
+        """The project's files on the server, for a backup: its state, history, restore points, chat and
+        every audio file (originals; not the proxies, which can be made again)."""
+        out = []
+        for f in sorted(p.folder.rglob("*")):
+            rel = f.relative_to(p.folder).as_posix()
+            if f.is_file() and not rel.startswith("proxies/") and not f.name.endswith((".part", ".tmp")):
+                out.append((rel, f))
+        return out
+
+    async def send_backup(self, writer, p: Project):
+        p.save(force=True)
+        files = await asyncio.get_running_loop().run_in_executor(None, self.backup_files, p)
+        sizes = [f.stat().st_size for _, f in files]
+        await self.send_raw(writer, {"type": "backup", "name": p.name, "files": len(files), "bytes": sum(sizes)})
+        for (rel, f), size in zip(files, sizes):
+            await self.send_raw(writer, {"type": "backup_file", "name": rel, "size": size})
+            with open(f, "rb") as fh:
+                while True:
+                    b = fh.read(CHUNK)
+                    if not b:
+                        break
+                    await self.send_raw(writer, {"type": "chunk", "data": base64.b64encode(b).decode()})
+        await self.send_raw(writer, {"type": "backup_done"})
+        log(f"[{p.name}] sent a backup ({len(files)} files, {sum(sizes) // 1_000_000} MB)")
+
     @staticmethod
     async def send_raw(writer, msg):
         writer.write((json.dumps(msg, separators=(",", ":")) + "\n").encode("utf-8"))
@@ -934,6 +1000,9 @@ class Server:
                 await self.send_raw(writer, {"type": "error", "error": "different ReaSync version - update your client"})
                 raise ConnectionError("protocol mismatch")
             p = self.projects.get(hello.get("project"))
+            if p is None and isinstance(hello.get("project"), int) and hello["project"] in self.deleted_ids():
+                await self.send_raw(writer, {"type": "error", "error": "wrong password: that project was deleted from the server"})
+                raise ConnectionError(f"{addr} asked for deleted project #{hello['project']}")
             if p is None or not hmac.compare_digest(str(hello.get("mac", "")), self.mac(p.password, nonce)):
                 self.auth_failed(ip)
                 await asyncio.sleep(0.5)
@@ -980,8 +1049,11 @@ class Server:
                 await self.send_raw(writer, {"type": "error", "error": problem})
                 writer.close()
                 return
-            p = self.new_project(title, str(hello.get("by") or ""))
-            await self.send_raw(writer, {"type": "project_created", "name": p.name, "id": p.id, "code": self.code_for(p)})
+            token = secrets.token_hex(16)    # (only this launcher gets it: it lets that person delete the project)
+            p = self.new_project(title, str(hello.get("by") or ""), discord=hello.get("discord") is not False,
+                                 owner=hashlib.sha256(token.encode()).hexdigest())
+            await self.send_raw(writer, {"type": "project_created", "name": p.name, "id": p.id, "code": self.code_for(p),
+                                         "owner": token})
         elif hello.get("action") == "check":
             await self.send_raw(writer, {"type": "ok", "name": self.name})
         elif hello.get("action") == "discord_link":
@@ -1004,12 +1076,32 @@ class Server:
                     on = p.online()
                     size, nfiles, start, files = await asyncio.get_running_loop().run_in_executor(None, p.media_size)
                     out[str(p.id)] = {"online": len(on), "names": on, "total": len(p.members()), "name": p.name,
-                                      "bytes": size, "files": nfiles, "proxy_bytes": start, "media": files}
+                                      "bytes": size, "files": nfiles, "proxy_bytes": start, "media": files,
+                                      "mine": self.is_owner(p, q.get("owner", ""), hello.get("by", ""), nonce)}
                 elif p:
                     wrong += 1     # (each one is a guess at that project's code)
             if wrong:
                 self.auth_failed((writer.get_extra_info("peername") or ("?",))[0], wrong)
             await self.send_raw(writer, {"type": "presence", "online": len(everyone), "projects": out})
+        elif hello.get("action") in ("delete_project", "backup"):
+            q = hello.get("project") if isinstance(hello.get("project"), dict) else {}
+            p = self.projects.get(q.get("id"))
+            if not (p and hmac.compare_digest(str(q.get("mac", "")), self.mac(p.password, nonce))):
+                self.auth_failed((writer.get_extra_info("peername") or ("?",))[0])
+                await self.send_raw(writer, {"type": "error", "error": "wrong project code"})
+            elif hello["action"] == "backup":
+                await self.send_backup(writer, p)     # (anyone with the code gets these files anyway)
+            elif not self.is_owner(p, q.get("owner", ""), hello.get("by", ""), nonce):
+                await self.send_raw(writer, {"type": "error", "error": "only the person who made this project "
+                                             "(or the server's owner, on the dashboard) can delete it"})
+            else:
+                who = " ".join(str(hello.get("by") or "its owner").split())[:40]
+                try:
+                    self.delete_project(p, who, hello.get("confirm"))
+                except (ValueError, OSError) as e:
+                    await self.send_raw(writer, {"type": "error", "error": str(e)})
+                else:
+                    await self.send_raw(writer, {"type": "ok"})
         elif hello.get("action") in ("restore_points", "restore"):
             q = hello.get("project") if isinstance(hello.get("project"), dict) else {}
             p = self.projects.get(q.get("id"))
@@ -1696,6 +1788,8 @@ class Server:
                 self.want_proxy(p, f)
             log(f"proxies: files over {PROXY_MIN // 1_000_000} MB get an Opus {PROXY_BITRATE} copy (ffmpeg: {self.ffmpeg})"
                 + (f" - {self.proxy_q.qsize()} to make" if self.proxy_q.qsize() else ""))
+        elif getattr(self.args, "no_proxies", False):
+            log("proxies: off (--no-proxies): everyone gets the original files")
         else:
             log("proxies: off - install ffmpeg (sudo apt install ffmpeg) and restart to send small copies of big files")
         asyncio.ensure_future(self.housekeeping())

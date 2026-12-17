@@ -60,7 +60,11 @@ try:
           and any(d.startswith(f"{oops}-") for d in os.listdir(f"{ROOT}/server/projects-deleted")), [p["name"] for p in s["projects"]])
     open(f"{ROOT}/server/projects/{hound}/media/a.wav", "wb").write(b"x")
     st, j = api("/api/delete", {"id": hound}, ck)
-    check("T9. a project with anything in it can't be deleted from here", st == 400 and "empty" in j.get("error", ""), (st, j))
+    check("T9. a project with work in it needs its title typed to be deleted", st == 400 and "type its title" in j.get("error", ""), (st, j))
+    st, j = api("/api/delete", {"id": hound, "confirm": "hound  DOG"}, ck)
+    check("T9b. ...and with its title it's deleted (kept in projects-deleted)", st == 200
+          and any(d.startswith(f"{hound}-") and os.path.exists(f"{ROOT}/server/projects-deleted/{d}/media/a.wav")
+                  for d in os.listdir(f"{ROOT}/server/projects-deleted")), (st, j))
     st, j = api("/api/new", {"title": "Next"}, ck)
     check("T10. a deleted project's number is never reused (its old code can't open the new one)", j["id"] > oops, j)
 finally:

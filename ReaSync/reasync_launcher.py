@@ -479,7 +479,12 @@ def project_name_for(cfg, code):
         s.close()
 
 
-def presence(cfg, codes):
+def owner_proof(token, nonce):
+    """Proves we made a project (we hold its owner token) without sending the token."""
+    return hmac.new(hashlib.sha256(token.encode()).hexdigest().encode(), nonce.encode(), hashlib.sha256).hexdigest()
+
+
+def presence(cfg, codes, owners=None, by=""):
     """Who's online: (people on the server, {project code: {online, total, names}}). Counts for a project
     come back only for codes we really have (each is proven with its own password)."""
     sc = rb.parse_server_code(cfg.get("server_code", ""))
@@ -492,8 +497,11 @@ def presence(cfg, codes):
             prj = rb.parse_project_code(code)
             if prj:
                 by_id[str(prj[0])] = code
-                asks.append({"id": prj[0], "mac": hmac.new(prj[1].encode(), ch["nonce"].encode(), hashlib.sha256).hexdigest()})
-        f.write((json.dumps({"type": "admin", "action": "presence", "projects": asks,
+                ask = {"id": prj[0], "mac": hmac.new(prj[1].encode(), ch["nonce"].encode(), hashlib.sha256).hexdigest()}
+                if (owners or {}).get(code):
+                    ask["owner"] = owner_proof(owners[code], ch["nonce"])
+                asks.append(ask)
+        f.write((json.dumps({"type": "admin", "action": "presence", "projects": asks, "by": by,
                              "key_mac": hmac.new(sc[2].encode(), ch["nonce"].encode(), hashlib.sha256).hexdigest()})
                  + "\n").encode())
         f.flush()
@@ -505,8 +513,9 @@ def presence(cfg, codes):
         s.close()
 
 
-def project_admin(cfg, code, req):
-    """An admin request about one project, proven with that project's code (restore points)."""
+def project_admin(cfg, code, req, owner="", stream=None):
+    """An admin request about one project, proven with that project's code (restore points, delete,
+    backup). owner: our owner token for it, if we made it. stream(f, first_reply): reads a long answer."""
     sc = rb.parse_server_code(cfg.get("server_code", ""))
     prj = rb.parse_project_code(code)
     if not sc or not prj:
@@ -515,6 +524,8 @@ def project_admin(cfg, code, req):
     try:
         req = dict(req, type="admin", key_mac=hmac.new(sc[2].encode(), ch["nonce"].encode(), hashlib.sha256).hexdigest(),
                    project={"id": prj[0], "mac": hmac.new(prj[1].encode(), ch["nonce"].encode(), hashlib.sha256).hexdigest()})
+        if owner:
+            req["project"]["owner"] = owner_proof(owner, ch["nonce"])
         f.write((json.dumps(req) + "\n").encode())
         f.flush()
         s.settimeout(30)
@@ -522,8 +533,8 @@ def project_admin(cfg, code, req):
         if rep.get("type") == "error":
             raise ConnectionError(rep.get("error", "the server said no"))
         if not rep:
-            raise ConnectionError("this server doesn't have restore points yet - it needs ReaSync 1.4.0")
-        return rep
+            raise ConnectionError("this server doesn't do that yet - it needs a newer ReaSync")
+        return stream(f, rep) if stream else rep
     finally:
         s.close()
 
@@ -543,11 +554,66 @@ def looks_like_code(text):
     return bool(rb.parse_server_code(text) or (m and rb.parse_project_code(m.group(0))))
 
 
-def create_project(cfg, name, by):
-    rep = _admin(cfg, {"action": "new_project", "project_name": name, "by": by})
+def create_project(cfg, name, by, discord=True):
+    """Returns (title, code, owner token). The token (from servers 1.4.3+) lets us delete it later."""
+    rep = _admin(cfg, {"action": "new_project", "project_name": name, "by": by, "discord": bool(discord)})
     if rep.get("type") != "project_created":
         raise ConnectionError("the server didn't create the project")
-    return rep["name"], rep["code"]
+    return rep["name"], rep["code"], str(rep.get("owner") or "")
+
+
+def save_backup(cfg, proj, dest, progress=lambda t: None):
+    """A backup zip of one project: its folder here (what REAPER opens, without proxies) and the
+    server's copy (every original audio file, its history, restore points and chat) in 'Server copy'."""
+    import zipfile
+    name = safe_name(proj["name"])
+    local = sessions_root() / name
+    tmp = Path(str(dest) + ".part")
+    have = {}
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+        if local.is_dir():
+            for f in sorted(local.rglob("*")):
+                rel = f.relative_to(local)
+                if f.is_file() and rel.parts[0] != "ReaSync Proxies" and not f.name.endswith((".part", ".tmp")):
+                    big = f.suffix.lower() in (".wav", ".flac", ".mp3", ".ogg", ".opus", ".aif", ".aiff", ".m4a")
+                    z.write(f, f"{name}/{rel.as_posix()}", zipfile.ZIP_STORED if big else zipfile.ZIP_DEFLATED)
+                    have[f.name.lower()] = f.stat().st_size
+            progress(f"Saved your copy of \"{proj['name']}\" - now the server's...")
+
+        def stream(f, rep):
+            if rep.get("type") != "backup":
+                raise ConnectionError(rep.get("error") or "the server didn't send a backup")
+            total, done, out = int(rep.get("bytes") or 0), 0, None
+            while True:
+                msg = json.loads(f.readline() or b"{}")
+                t = msg.get("type")
+                if t == "backup_file":
+                    if out:
+                        out.close()
+                    rel = str(msg.get("name") or "")
+                    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+                        raise ConnectionError("the server sent a strange file name")
+                    # (audio we already put in from here is the same file: skip it)
+                    dup = rel.startswith("media/") and have.get(rel.rsplit("/", 1)[-1].lower()) == msg.get("size")
+                    out = None if dup else z.open(f"{name}/Server copy/{rel}", "w", force_zip64=True)
+                    if dup:
+                        done += int(msg.get("size") or 0)
+                elif t == "chunk":
+                    b = base64.b64decode(msg["data"])
+                    if out:
+                        out.write(b)
+                        done += len(b)
+                    if total:
+                        progress(f"Downloading the server's copy... {done * 100 // max(total, 1)}%")
+                elif t == "backup_done":
+                    if out:
+                        out.close()
+                    return {"ok": True}
+                else:
+                    raise ConnectionError(msg.get("error") or "the backup stopped halfway")
+        project_admin(cfg, proj["code"], {"action": "backup"}, stream=stream)
+    os.replace(tmp, dest)
+    return dest
 
 
 def invite_text(cfg, proj):
@@ -1203,11 +1269,13 @@ def run_gui(cfg, reaper_path, want_install=False, install_res=None):
                                     "(To get into a project someone shared, use 'Join with code...'.)", parent=root)
                 return do_join(name)
         try:
-            pname, code = create_project(cfg, name[:80], cfg["username"])
+            pname, code, owner = create_project(cfg, name[:80], cfg["username"])
         except (OSError, ConnectionError, ValueError) as e:
             messagebox.showerror("ReaSync", f"Couldn't create the project:\n{e}")
             return
         proj = {"name": pname, "code": code, "last": 0}
+        if owner:
+            proj["owner"] = owner
         if messagebox.askyesno("New project", f"Start \"{pname}\" from a saved project file (.rpp)?\n\n"
                                "Yes: pick it - best one saved with 'Copy all media into project directory'\n"
                                "(its whole folder is copied in, audio included).\n"
@@ -1656,8 +1724,10 @@ def serve():
             raise ConnectionError("add your server first: paste the server code you were given")
         where = server_key(a.get("server")) or srvs[0]["code"]
         scfg = for_server(cfg, where)
-        pname, code = create_project(scfg, name, cfg.get("username", ""))
+        pname, code, owner = create_project(scfg, name, cfg.get("username", ""), a.get("discord") is not False)
         proj = {"name": pname, "code": code, "last": 0, "server": where}
+        if owner:
+            proj["owner"] = owner     # (lets you delete it from the server later)
         # (on your list the moment the server has it: before, a copy that went wrong left the project on the
         # server but not on your list, and trying again made the same project a second and third time)
         with cfg_lock:
@@ -1684,6 +1754,28 @@ def serve():
             save_config(cfg)
         return True
 
+    def backup(a, progress):
+        proj, c = proj_and_cfg(a)
+        dest = Path(str(a.get("path") or ""))
+        if not dest.name:
+            raise ValueError("pick where to save the backup")
+        save_backup(c, proj, dest, progress)
+        launcher_log(f"saved a backup of \"{proj['name']}\" to {dest}")
+        return {"path": str(dest)}
+
+    def delete(a, progress):
+        """Delete a project you made from the server (it's kept there in projects-deleted) and from your list.
+        Your own folder of it stays where it is."""
+        proj, c = proj_and_cfg(a)
+        progress("Deleting...")
+        project_admin(c, proj["code"], {"action": "delete_project", "confirm": str(a.get("confirm") or ""),
+                                        "by": cfg.get("username", "")}, owner=proj.get("owner", ""))
+        with cfg_lock:
+            cfg["projects"] = [x for x in cfg["projects"] if x["code"] != proj["code"]]
+            save_config(cfg)
+        launcher_log(f"deleted \"{proj['name']}\" from the server")
+        return {"ok": True, "folder": str(sessions_root() / safe_name(proj["name"]))}
+
     def invite(a, progress):
         p = project(a["code"])
         return invite_text(for_server(cfg, p.get("server")), p)
@@ -1706,7 +1798,9 @@ def serve():
         def one(srv):
             codes = [p["code"] for p in cfg["projects"] if server_key(p.get("server")) == server_key(srv["code"])]
             try:
-                n, projects = presence(for_server(cfg, srv["code"]), codes)
+                n, projects = presence(for_server(cfg, srv["code"]), codes,
+                                       {p["code"]: p["owner"] for p in cfg["projects"] if p.get("owner")},
+                                       cfg.get("username", ""))
                 return srv["code"], {"online": n, "projects": projects, "error": ""}
             except (OSError, ConnectionError, ValueError) as e:
                 return srv["code"], {"online": None, "projects": {}, "error": str(e) or type(e).__name__}
@@ -1829,7 +1923,8 @@ def serve():
             "new_project": new_project, "import_plan": plan, "remove": remove, "invite": invite, "open": open_,
             "presence": presence_, "check_update": check_update_, "update": update, "discord_link": link,
             "install": install, "looks_like_code": is_code, "test_server": test_server,
-            "transfers": transfers, "restore_points": restore_points, "restore": restore}
+            "transfers": transfers, "restore_points": restore_points, "restore": restore,
+            "backup": backup, "delete": delete}
 
     def run(req):
         rid = req.get("id")

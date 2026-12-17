@@ -90,6 +90,9 @@ struct ProjPresence {
     full_todo: Option<u64>,
     #[serde(default)]
     proxied: bool,
+    /// (servers 1.4.3+) you made it, so you may delete it from the server
+    #[serde(default)]
+    mine: bool,
 }
 
 fn size_text(b: u64) -> String {
@@ -114,7 +117,7 @@ enum Pending {
     EditServer,
     Join,
     NewProject,
-    Plan { title: String, rpp: String, server: String },
+    Plan { title: String, rpp: String, server: String, discord: bool },
     Presence,
     CheckUpdate { manual: bool },
     Update,
@@ -127,6 +130,9 @@ enum Pending {
     TestServer { code: String },
     RestorePoints { code: String },
     Restore { name: String },
+    /// a backup before deleting: then the delete itself
+    Backup { code: String, name: String, confirm: String },
+    Delete { name: String },
 }
 
 #[derive(Deserialize, Clone)]
@@ -159,13 +165,15 @@ struct TestStep {
 
 enum Dialog {
     Join { text: String },
-    New { title: String, rpp: String, server: String },
-    ConfirmImport { title: String, rpp: String, files: u64, bytes: u64, server: String },
+    New { title: String, rpp: String, server: String, discord: bool },
+    ConfirmImport { title: String, rpp: String, files: u64, bytes: u64, server: String, discord: bool },
     Link { code: String, server: String },
     RemoveServer { code: String, name: String, projects: usize },
     /// Push (true) or Pull (false) the whole project
     Sync { push: bool },
     Remove { code: String, name: String },
+    /// delete a project you made from the server (typed title; a backup first if `backup`)
+    Delete { code: String, name: String, confirm: String, backup: bool },
     /// a project's restore points: None while they load; `pick` is the one being confirmed
     Restore { code: String, name: String, points: Option<Vec<RestorePoint>>, error: String, pick: Option<usize> },
     Install,
@@ -442,13 +450,21 @@ impl App {
             tests: std::mem::take(&mut self.form.tests),
         };
         // (for screenshots of the docs: REASYNC_SHOW=restore opens the first project's restore points,
-        // =test runs Test connection on the first server)
+        // =test runs Test connection on the first server, =new and =delete open those dialogs)
         if !self.install_offered {
             match std::env::var("REASYNC_SHOW").as_deref() {
                 Ok("restore") => if let Some(p) = st.projects.first() {
                     self.install_offered = true;
                     self.dialog = Some(Dialog::Restore { code: p.code.clone(), name: p.name.clone(), points: None, error: String::new(), pick: None });
                     self.call("restore_points", json!({"code": p.code}), Pending::RestorePoints { code: p.code.clone() });
+                },
+                Ok("new") => if let Some(x) = st.servers.first() {
+                    self.install_offered = true;
+                    self.dialog = Some(Dialog::New { title: "Summer EP".into(), rpp: String::new(), server: x.code.clone(), discord: false });
+                },
+                Ok("delete") => if let Some(p) = st.projects.first() {
+                    self.install_offered = true;
+                    self.dialog = Some(Dialog::Delete { code: p.code.clone(), name: p.name.clone(), confirm: p.name.clone(), backup: true });
                 },
                 Ok("test") => if let Some(x) = st.servers.first() {
                     self.install_offered = true;
@@ -569,11 +585,11 @@ impl App {
                     self.fail("Couldn't join", error);
                 }
             }
-            Pending::Plan { title, rpp, server } => {
+            Pending::Plan { title, rpp, server, discord } => {
                 if ok {
                     let files = result.get("files").and_then(Value::as_u64).unwrap_or(0);
                     let bytes = result.get("bytes").and_then(Value::as_u64).unwrap_or(0);
-                    self.dialog = Some(Dialog::ConfirmImport { title, rpp, files, bytes, server });
+                    self.dialog = Some(Dialog::ConfirmImport { title, rpp, files, bytes, server, discord });
                 } else {
                     self.fail("Couldn't read that project", error);
                 }
@@ -665,6 +681,25 @@ impl App {
             }
             Pending::Remove => {
                 self.call("state", json!({}), Pending::State);
+            }
+            Pending::Backup { code, name, confirm } => {
+                if ok {
+                    self.call_busy("delete", json!({"code": code, "confirm": confirm}), Pending::Delete { name },
+                                   "Backup saved - deleting...");
+                } else {
+                    self.fail("Couldn't save the backup, so nothing was deleted", error);
+                }
+            }
+            Pending::Delete { name } => {
+                if ok {
+                    let folder = result.get("folder").and_then(Value::as_str).unwrap_or("").to_string();
+                    self.dialog = None;
+                    self.say(format!("Deleted \u{201c}{name}\u{201d} from the server. Your own copy is still in {folder}"));
+                    self.call("state", json!({}), Pending::State);
+                    self.call("presence", json!({}), Pending::Presence);
+                } else {
+                    self.fail("Couldn't delete the project", error);
+                }
             }
             Pending::RestorePoints { code } => {
                 if let Some(Dialog::Restore { code: c, points, error: e, .. }) = self.dialog.as_mut() {
@@ -895,7 +930,7 @@ impl App {
         let first_server = st.servers.first().map(|x| x.code.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(RichText::new("+  New project").strong()).fill(ACCENT.gamma_multiply(0.6))).clicked() {
-                self.dialog = Some(Dialog::New { title: String::new(), rpp: String::new(), server: first_server.clone() });
+                self.dialog = Some(Dialog::New { title: String::new(), rpp: String::new(), server: first_server.clone(), discord: true });
             }
             if ui.button("Join with a code").clicked() {
                 self.dialog = Some(Dialog::Join { text: String::new() });
@@ -1005,6 +1040,11 @@ impl App {
                         }
                         if ui.button("Remove from my list...").clicked() {
                             self.dialog = Some(Dialog::Remove { code: p.code.clone(), name: p.name.clone() });
+                            ui.close_menu();
+                        }
+                        if pres.as_ref().map(|x| x.mine).unwrap_or(false)
+                            && ui.button(RichText::new("Delete from the server...").color(ERR)).on_hover_text("You made this project, so you can delete it for everyone").clicked() {
+                            self.dialog = Some(Dialog::Delete { code: p.code.clone(), name: p.name.clone(), confirm: String::new(), backup: true });
                             ui.close_menu();
                         }
                     });
@@ -1490,7 +1530,7 @@ impl App {
                     });
                 });
             }
-            Dialog::New { title, rpp, server } => {
+            Dialog::New { title, rpp, server, discord } => {
                 window("New project").show(ctx, |ui| {
                     ui.label("Give it a title (everyone sees this in their list):");
                     ui.add(egui::TextEdit::singleline(title).desired_width(420.0));
@@ -1514,13 +1554,19 @@ impl App {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        ui.label("Discord:");
+                        ui.selectable_value(discord, true, "Show").on_hover_text("A post in your Discord server's ReaSync channel, with a Request to join button");
+                        ui.selectable_value(discord, false, "Hide").on_hover_text("No post: only people you send the invite to know about it");
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
                         if ui.add_enabled(!title.trim().is_empty(), egui::Button::new("Create")).clicked() {
                             let t = title.trim().to_string();
                             if rpp.is_empty() {
-                                self.call_busy("new_project", json!({"name": t, "server": server.as_str()}), Pending::NewProject, "Creating the project...");
+                                self.call_busy("new_project", json!({"name": t, "server": server.as_str(), "discord": *discord}), Pending::NewProject, "Creating the project...");
                             } else {
                                 let r = rpp.clone();
-                                self.call_busy("import_plan", json!({"rpp": r}), Pending::Plan { title: t, rpp: r, server: server.clone() },
+                                self.call_busy("import_plan", json!({"rpp": r}), Pending::Plan { title: t, rpp: r, server: server.clone(), discord: *discord },
                                                "Looking at the project folder...");
                             }
                         }
@@ -1530,14 +1576,14 @@ impl App {
                     });
                 });
             }
-            Dialog::ConfirmImport { title, rpp, files, bytes, server } => {
-                let (t, r, f, b, sv) = (title.clone(), rpp.clone(), *files, *bytes, server.clone());
+            Dialog::ConfirmImport { title, rpp, files, bytes, server, discord } => {
+                let (t, r, f, b, sv, dc) = (title.clone(), rpp.clone(), *files, *bytes, server.clone(), *discord);
                 window("New project").show(ctx, |ui| {
                     ui.label(format!("\u{201c}{t}\u{201d} starts from that project: {f} files, {:.1} GB are copied into your shared folder.",
                                      b as f64 / 1e9));
                     ui.horizontal(|ui| {
                         if ui.button("Create").clicked() {
-                            self.call_busy("new_project", json!({"name": t, "rpp": r, "server": sv}), Pending::NewProject, "Creating the project...");
+                            self.call_busy("new_project", json!({"name": t, "rpp": r, "server": sv, "discord": dc}), Pending::NewProject, "Creating the project...");
                         }
                         if ui.button("Cancel").clicked() {
                             keep = false;
@@ -1570,6 +1616,41 @@ impl App {
                         if ui.button("Remove").clicked() {
                             self.call("remove", json!({"code": c}), Pending::Remove);
                             keep = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
+            Dialog::Delete { code, name, confirm, backup } => {
+                let (c, n) = (code.clone(), name.clone());
+                window("Delete project").show(ctx, |ui| {
+                    ui.label(format!("Delete \u{201c}{n}\u{201d} from the server, for everyone?"));
+                    ui.label(RichText::new("Its code stops working, anyone in it is disconnected and its Discord post goes. \
+                                            Your own folder of it stays on this PC. (The server's owner can still bring it back.)").small().color(MUTED));
+                    ui.add_space(6.0);
+                    ui.checkbox(backup, "Download a backup first: your folder of it, plus the server's copy of every original audio file");
+                    ui.add_space(6.0);
+                    ui.label("Type its title to confirm:");
+                    ui.add(egui::TextEdit::singleline(confirm).desired_width(420.0).hint_text(n.as_str()));
+                    let typed = confirm.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+                        == n.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+                    ui.horizontal(|ui| {
+                        let go = egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(ERR.gamma_multiply(0.8));
+                        if ui.add_enabled(typed, go).clicked() {
+                            let cf = confirm.clone();
+                            if *backup {
+                                let day = chrono::Local::now().format("%Y-%m-%d");
+                                let safe: String = n.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch }).collect();
+                                if let Some(path) = rfd::FileDialog::new().add_filter("Zip", &["zip"])
+                                    .set_file_name(format!("{safe} backup {day}.zip")).set_title("Save the backup").save_file() {
+                                    self.call_busy("backup", json!({"code": c, "path": path.display().to_string()}),
+                                                   Pending::Backup { code: c.clone(), name: n.clone(), confirm: cf }, "Saving the backup...");
+                                }
+                            } else {
+                                self.call_busy("delete", json!({"code": c, "confirm": cf}), Pending::Delete { name: n.clone() }, "Deleting...");
+                            }
                         }
                         if ui.button("Cancel").clicked() {
                             keep = false;

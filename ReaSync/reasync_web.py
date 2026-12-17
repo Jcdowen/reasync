@@ -134,7 +134,7 @@ class WebUI:
             disk = None
         try:
             load = os.getloadavg()
-        except OSError:
+        except (OSError, AttributeError):   # (Windows has no load average)
             load = None
         now = time.time()
         projects, online, conns = [], 0, []
@@ -244,6 +244,14 @@ class WebUI:
         p = self.srv.projects.get(pid)
         if p is None:
             return await self.send(writer, 404, "text/plain", b"no such project")
+        # 'download a backup, then delete': a ticket from POST /api/delete (so no link elsewhere can delete)
+        ticket = (parse_qs(path.partition("?")[2]).get("ticket") or [""])[0]
+        then_delete = None
+        if ticket:
+            t = getattr(self, "tickets", {}).pop(ticket, None)
+            if not t or t[0] != p.id or t[2] < time.time():
+                return await self.send(writer, 403, "text/plain", b"that delete has expired - try again")
+            then_delete = t[1]
         try:
             p.save(force=True)
         except OSError:
@@ -284,9 +292,18 @@ class WebUI:
         t0 = time.time()
         try:
             await loop.run_in_executor(None, make)
+            await writer.drain()
             self.srv.log_web(f"dashboard: project #{p.id} downloaded in {time.time() - t0:.0f}s")
         except Exception as e:   # (the browser cancelled, or a file vanished)
-            self.srv.log_web(f"dashboard: download of project #{p.id} stopped: {e!r}")
+            self.srv.log_web(f"dashboard: download of project #{p.id} stopped: {e!r}"
+                             + (" - so it wasn't deleted" if then_delete is not None else ""))
+            return
+        if then_delete is not None and self.srv.projects.get(p.id) is p:
+            try:
+                self.srv.delete_project(p, "the web dashboard (after a backup)", then_delete)
+                self.sizes.pop(p.id, None)
+            except (ValueError, OSError) as e:
+                self.srv.log_web(f"dashboard: project #{p.id} wasn't deleted after its backup: {e}")
 
     async def json_reply(self, writer, obj, code=200):
         await self.send(writer, code, "application/json", json.dumps(obj).encode())
@@ -383,8 +400,17 @@ class WebUI:
                 p = self.srv.projects.get(int(req.get("id") or 0))
                 if not p:
                     return await self.json_reply(writer, {"error": "no such project"}, 400)
+                if req.get("backup"):   # (a ticket for 'download a backup, then delete')
+                    try:
+                        self.srv.delete_check(p, req.get("confirm"))
+                    except ValueError as e:
+                        return await self.json_reply(writer, {"error": str(e)}, 400)
+                    self.tickets = {k: v for k, v in getattr(self, "tickets", {}).items() if v[2] > time.time()}
+                    t = secrets.token_urlsafe(24)
+                    self.tickets[t] = (p.id, req.get("confirm"), time.time() + 300)
+                    return await self.json_reply(writer, {"ticket": t})
                 try:
-                    self.srv.delete_project(p, "the web dashboard")
+                    self.srv.delete_project(p, "the web dashboard", req.get("confirm"))
                 except (ValueError, OSError) as e:
                     return await self.json_reply(writer, {"error": str(e)}, 400)
                 self.sizes.pop(p.id, None)
@@ -619,8 +645,25 @@ function drawDiscord(){const d=S.discord||{};const col={online:'good',connecting
   d.invite?el('div',null,el('a',{href:d.invite,target:'_blank',rel:'noopener',style:'color:#8fb8ff'},'Add the bot to your server'),
    el('span',{class:'mute'},' (pick your server, keep the permissions ticked - do it again after updating, it may need new ones)')):null,
   (d.links&&d.links.length)?el('div',{class:'mute'},'Linked: '+d.links.map(l=>l.name+' = @'+l.user).join(', ')):null].filter(Boolean));}
-async function del(p){if(!confirm('Delete the empty project "'+p.name+'" (#'+p.id+')?\n\nIts code stops working. (It is kept on the server in projects-deleted.)'))return;
- const r=await api('/api/delete',{id:p.id});if(r.error){alert(r.error);return;}flash('Deleted "'+p.name+'"');load();}
+function del(p){const empty=!p.tracks&&!p.items&&!p.media&&!p.upload;
+ const bg=el('div',{style:'position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;z-index:9'});
+ const inp=el('input',{type:'text',placeholder:p.name,style:'width:100%;margin:8px 0'});
+ const bk=el('input',{type:'checkbox'});bk.checked=!empty;
+ const close=()=>bg.remove();
+ const go=async()=>{const c=inp.value;
+  if(bk.checked){const r=await api('/api/delete',{id:p.id,confirm:c,backup:true});if(r.error){alert(r.error);return;}
+   close();location.href='/api/download?id='+p.id+'&ticket='+encodeURIComponent(r.ticket);
+   flash('Downloading the backup - "'+p.name+'" is deleted once it has finished');setTimeout(load,4000);return;}
+  const r=await api('/api/delete',{id:p.id,confirm:c});if(r.error){alert(r.error);return;}close();flash('Deleted "'+p.name+'"');load();};
+ bg.append(el('div',{class:'card',style:'max-width:520px;padding:18px'},
+  el('h3',{},'Delete "'+p.name+'" (#'+p.id+')?'),
+  el('p',{class:'mute small'},(empty?'It is empty. ':'It has '+p.tracks+' tracks, '+p.items+' items and '+p.media+' audio files ('+bytes(p.size)+'). ')+
+   (p.people.length?'The '+p.people.length+' people in it now are disconnected. ':'')+
+   'Its code stops working for everyone and its Discord post goes. It is moved to projects-deleted on the server, not erased.'),
+  empty?null:el('div',{},el('div',{},'Type its title to confirm:'),inp),
+  el('label',{},bk,' Download a backup first (a zip of everything; the project is deleted only once the download has finished)'),
+  el('div',{style:'margin-top:12px;display:flex;gap:8px'},el('button',{onclick:go},'Delete'),el('button',{class:'link',onclick:close},'Cancel'))));
+ document.body.append(bg);if(!empty)inp.focus();}
 async function rename(p){const t=prompt('New title for "'+p.name+'":',p.name);if(!t||!t.trim())return;await api('/api/rename',{id:p.id,title:t.trim()});load();}
 function card(label,value,sub,pct){return el('div',{class:'card'},el('small',null,label),el('b',null,value),sub?el('small',null,sub):null,
  pct!=null?el('div',{class:'bar'},el('i',{style:'width:'+Math.min(100,Math.max(0,pct)).toFixed(0)+'%'})):null);}
@@ -645,7 +688,7 @@ function draw(){if(!S)return;
   el('td',null,el('div',null,el('span',{class:'name'},p.name),' ',p.people.length?el('span',{class:'live'},'LIVE'):null,
      el('button',{class:'link',title:'Rename',onclick:()=>rename(p)},'rename'),
      el('a',{class:'link',href:'/api/download?id='+p.id,title:'Download the whole project folder (audio, history, restore points, chat) as a zip'},'download'),
-     (!p.tracks&&!p.items&&!p.media&&!p.people.length&&!p.upload)?el('button',{class:'link',title:'Delete this empty project',onclick:()=>del(p)},'delete'):null,
+     el('button',{class:'link',title:'Delete this project (kept on the server in projects-deleted)',onclick:()=>del(p)},'delete'),
      (S.discord&&S.discord.configured)?el('button',{class:'link',title:p.on_discord?'Take it off the Discord channel':'List it on the Discord channel',
        onclick:()=>listOnDiscord(p,!p.on_discord)},p.on_discord?'hide from Discord':'show on Discord'):null),
    el('div',{class:'mute small'},'#'+p.id+' · made '+(p.created?new Date(p.created*1000).toLocaleDateString():'?')+(p.created_by?' by '+p.created_by:''))),

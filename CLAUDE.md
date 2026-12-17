@@ -34,12 +34,13 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
     LIVE bar and does everything else through the helper. It's in `UPDATE_FILES` but only counts on
     Windows (`platform_files`); a running exe is renamed to `.old` before being replaced (`replace_file`).
   - `reasync_server.py`: asyncio server. It holds the authoritative project state (per-track `trev`,
-    `shared_mix`, history, snapshots, media, chat) and handles the admin channel (new project, presence,
+    `shared_mix`, history, snapshots, media, chat) and handles the admin channel (new project with an owner token whose proof lets its maker delete it, presence,
     update_info/update_get, discord_link). It installs updates dropped on the dashboard (`/api/update`),
     restarts into newer uploaded server code (`run_newest`, with a boot guard that falls back), and keeps
     per-connection stats.
   - `reasync_web.py`: the dashboard (port 8080, LAN only, password). Stats, connections, projects
-    (rename/delete-empty/hide from Discord), project upload, the Update ReaSync drop zone, and the Discord
+    (rename, delete any project, hide from Discord; 'backup first' is a POST ticket then a download that
+    deletes only once it's all sent), project upload, the Update ReaSync drop zone, and the Discord
     setup.
   - `reasync_discord.py`: a stdlib-only Discord bot (hand-written gateway websocket plus REST) running
     inside the server. It keeps a forum post per project, handles Request to join → Approve/Deny →
@@ -47,6 +48,10 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
     (local IPC pipe) used by the bridge.
   - `server/install_server.sh`: installs to /opt/reasync with data in /var/lib/reasync, plus a systemd
     unit (sandboxed: it can only write /var/lib/reasync), the `reasync` CLI and ufw rules.
+  - `server/Dockerfile`, `server/docker-compose.yml`, `server/reasync-docker.sh`: the server as a
+    container (python slim + openssl + ffmpeg, uid 10001, data in the `/data` volume, host networking so
+    UPnP and ufw still work). The script is both the entry point and the in-container `reasync` CLI;
+    `test/test_docker.py` checks it, and builds the image where Docker is installed.
   - `reasync_migrate.py`, `ReaSync - move 0.3 users.bat`: one-off migration from the old 0.3 host.
 - `launcher/`: the Rust source of `ReaSync.exe` (`cargo build --release`; `cargo test` for its unit tests).
 - `test/`: everything runs here on Linux with no REAPER. `e2e.py` loads ReaSync.lua into real Lua 5.4

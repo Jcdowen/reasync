@@ -1,0 +1,34 @@
+# ReaSync server with Docker:   cd ReaSync/server && docker compose up -d --build
+# Server code:     docker exec reasync reasync code
+# Dashboard login: docker exec reasync reasync web-password
+# Log:             docker logs -f reasync
+services:
+  reasync:
+    build:
+      context: ..
+      dockerfile: server/Dockerfile
+    image: reasync-server
+    container_name: reasync
+    restart: unless-stopped
+    init: true                 # (passes 'docker stop' on to the server, so it saves and stops at once)
+    # Host networking (Linux): the server sees your real network, so UPnP can open the port on your
+    # router, and your firewall (ufw) still guards the dashboard. Docker's published ports would skip ufw
+    # and put the dashboard on the internet; if you can't use host networking, see the 'ports' below.
+    network_mode: host
+    environment:
+      PORT: "9340"             # what friends connect to (forward this TCP port on your router)
+      WEB_PORT: "8080"         # the dashboard: keep it on your home network; 0 = off
+      ADVERTISE: ""            # the address in codes (a DDNS name or IP); blank = your public IP
+      EXTRA: ""                # more options, e.g. "--no-upnp --name Home"
+    volumes:
+      # projects, audio, codes, certificate and uploaded updates. Moving from install_server.sh?
+      # Use /var/lib/reasync:/data instead (stop the old one first:  sudo systemctl disable --now reasync
+      # then  sudo chown -R 10001:10001 /var/lib/reasync) and the codes stay the same.
+      - reasync-data:/data
+    # Without host networking (Docker Desktop, say), remove 'network_mode' and use this, with the
+    # dashboard on your LAN address only (UPnP won't work: forward the port on your router):
+    # ports:
+    #   - "9340:9340"
+    #   - "192.168.1.10:8080:8080"
+volumes:
+  reasync-data:
