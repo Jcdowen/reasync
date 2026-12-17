@@ -78,16 +78,18 @@ struct ProjPresence {
     total: u64,
     #[serde(default)]
     names: Vec<String>,
-    /// the project's audio on the server (servers 1.4.0+), and how much of it is on this PC
+    /// the audio the project uses, on the server
     #[serde(default)]
     bytes: Option<u64>,
     #[serde(default)]
-    local_bytes: Option<u64>,
-    /// with proxies for the big files (what opening it downloads unless Full-res is on)
-    #[serde(default)]
-    proxy_bytes: Option<u64>,
-    #[serde(default)]
     full_res: bool,
+    /// (servers 1.4.1+) exact, file by file: what opening it downloads now, and for full-res
+    #[serde(default)]
+    todo: Option<u64>,
+    #[serde(default)]
+    full_todo: Option<u64>,
+    #[serde(default)]
+    proxied: bool,
 }
 
 fn size_text(b: u64) -> String {
@@ -275,6 +277,22 @@ fn when(t: f64) -> String {
     match Local.timestamp_opt(t as i64, 0) {
         chrono::LocalResult::Single(d) => d.format("%d %b %Y %H:%M").to_string(),
         _ => String::new(),
+    }
+}
+
+/// "today 08:26", "yesterday 21:10", "13 Dec" (or "14 Dec 2025" in another year)
+fn short_when(t: f64) -> String {
+    if t <= 0.0 {
+        return "never opened".into();
+    }
+    use chrono::{Datelike, Local, TimeZone};
+    let (Some(d), now) = (Local.timestamp_opt(t as i64, 0).single(), Local::now()) else { return String::new() };
+    let days = now.date_naive().signed_duration_since(d.date_naive()).num_days();
+    match days {
+        0 => format!("today {}", d.format("%H:%M")),
+        1 => format!("yesterday {}", d.format("%H:%M")),
+        _ if d.year() == now.year() => d.format("%-d %b").to_string(),
+        _ => d.format("%-d %b %Y").to_string(),
     }
 }
 
@@ -944,39 +962,37 @@ impl App {
                             ui.label(RichText::new("LIVE").small().strong().color(LIVE));
                         }
                     });
+                    // short: who's in it (only when someone is), what's left to download (only when there's
+                    // something), and when you last opened it. The details are in the tooltip.
                     let who = match &pres {
-                        Some(x) if !x.names.is_empty() => format!("{} of {} here now: {}", x.online, x.total, x.names.join(", ")),
-                        Some(x) if x.total == 0 => "nobody has joined it yet".to_string(),
-                        Some(x) => format!("nobody's in it right now  \u{00b7}  {} {} worked on it", x.total,
-                                           if x.total == 1 { "person has" } else { "people have" }),
-                        None => String::new(),
+                        Some(x) if !x.names.is_empty() => format!("{} here", x.names.join(", ")),
+                        _ => String::new(),
                     };
+                    let mut detail = Vec::new();
+                    if let Some(x) = &pres {
+                        detail.push(if x.total == 0 { "nobody has joined it yet".to_string() }
+                                    else { format!("{} {} worked on it", x.total, if x.total == 1 { "person has" } else { "people have" }) });
+                    }
                     let size = match &pres {
-                        Some(ProjPresence { bytes: Some(b), .. }) if *b == 0 => String::new(),
-                        Some(ProjPresence { bytes: Some(b), local_bytes, proxy_bytes: Some(pb), full_res: false, .. }) if pb + 1_000_000 < *b => {
-                            let todo = pb.saturating_sub(local_bytes.unwrap_or(0));
-                            if todo < 1_000_000 {
-                                format!("proxies all here  \u{00b7}  {} in full-res", size_text(*b))
-                            } else {
-                                format!("{} to start (proxies)  \u{00b7}  {} in full-res", size_text(todo), size_text(*b))
+                        Some(ProjPresence { bytes: Some(b), todo: Some(now), full_todo: Some(full), proxied, full_res, .. }) => {
+                            let proxies = *proxied && !*full_res;
+                            detail.push(format!("{} of audio", size_text(*b)));
+                            if proxies && *full >= 1_000_000 {
+                                detail.push(format!("{} more for full-res", size_text(*full)));
                             }
-                        }
-                        Some(ProjPresence { bytes: Some(b), local_bytes, .. }) => {
-                            let todo = b.saturating_sub(local_bytes.unwrap_or(0));
-                            if todo < 1_000_000 {
-                                format!("{} of audio, all here", size_text(*b))
-                            } else {
-                                format!("{} to download (of {})", size_text(todo), size_text(*b))
-                            }
+                            if *now >= 1_000_000 { format!("{} to download", size_text(*now)) } else { String::new() }
                         }
                         _ => String::new(),
                     };
-                    let line = [who, size, format!("last opened {}", when(p.last))]
+                    let line = [who, size, short_when(p.last)]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join("  \u{00b7}  ");
-                    ui.label(RichText::new(line).small().color(if pres.as_ref().map(|x| x.online > 0).unwrap_or(false) { LIVE } else { MUTED }));
+                    let r = ui.label(RichText::new(line).small().color(if pres.as_ref().map(|x| x.online > 0).unwrap_or(false) { LIVE } else { MUTED }));
+                    if !detail.is_empty() {
+                        r.on_hover_text(format!("{}\nlast opened {}", detail.join("\n"), when(p.last)));
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("More", |ui| {

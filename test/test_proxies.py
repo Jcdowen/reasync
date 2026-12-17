@@ -84,12 +84,28 @@ try:
     send(cdir, [{"op": "need_media", "names": ["big.wav"]}])
     ok.append(("a Full-res joiner gets the original", wait(lambda: os.path.exists(f"{cmedia}/big.wav"), 30)
                and not os.path.exists(f"{cmedia}/ReaSync Proxies")))
+    # an old take nobody uses any more doesn't count as something to download
+    smedia = glob.glob(f"{ROOT}/server/projects/*/media")[0]
+    open(f"{smedia}/deleted_take.wav", "wb").write(os.urandom(5_000_000))
     # the launcher sees both sizes
     rl.BASE = rl.Path(bdir)
     n, pres = rl.presence({"server_code": scode}, [pcode])
     v = pres.get(pcode) or {}
     ok.append((f"presence: {v.get('proxy_bytes', 0) / 1e6:.0f} MB to start, {v.get('bytes', 0) / 1e6:.0f} MB in full-res",
                0 < v.get("proxy_bytes", 0) < v.get("bytes", 0) / 2))
+    ok.append(("only the audio the project uses counts", v.get("bytes") == os.path.getsize(big) + os.path.getsize(small)
+               and [m[0] for m in v.get("media", [])] == ["big.wav", "small.wav"]))
+    # file by file against the session folder here
+    T = rl.Path(ROOT) / "launcher"; (T / "sessions" / "Song" / "sub").mkdir(parents=True)
+    json.dump({"media_root": str(T / "sessions")}, open(T / "config.json", "w"))
+    rl.BASE = T
+    (T / "sessions" / "Song" / "x.wav").write_bytes(b"1" * 100)
+    media = [["x.wav", 100, 0], ["y.wav", 200, 10], ["z.wav", 300, 0]]
+    a = rl.download_needed("Song", media, False)
+    (T / "sessions" / "Song" / "sub" / "y.wav.proxy.opus").write_bytes(b"1" * 10)
+    b = rl.download_needed("Song", media, False)
+    c = rl.download_needed("Song", media, True)
+    ok.append((f"what's left to download, file by file ({a}, {b}, {c})", a == (310, 500) and b == (300, 500) and c == (500, 500)))
 finally:
     for p in procs: p.kill()
     srv.terminate()

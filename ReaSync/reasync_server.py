@@ -267,25 +267,33 @@ class Project:
         return None
 
     def media_size(self):
-        """(bytes, files, start_bytes) of the project's audio on the server: everything (Full-res), and what
-        joining downloads with proxies (a proxy where there is one). Cached for a minute."""
+        """The audio the project's items use (files of deleted takes don't count: nobody downloads them):
+        (bytes, files, start_bytes, [[name, size, proxy_size or 0], ...]). start_bytes is what joining
+        downloads with proxies. Cached for a minute, or until the project changes."""
         now = time.monotonic()
         got = getattr(self, "_media_size", None)
-        if got and now - got[0] < 60:
+        if got and now - got[0] < 60 and got[2] == self.last_change:
             return got[1]
-        total = count = start = 0
-        try:
-            for f in self.media.rglob("*"):
-                if f.is_file() and not f.name.endswith(".part"):
-                    size = f.stat().st_size
-                    total += size
-                    count += 1
-                    px = self.proxy_ready(f) if self.proxy_worthy(f, size) else None
-                    start += px.stat().st_size if px else size
-        except OSError:
-            pass
-        self._media_size = (now, (total, count, start))
-        return total, count, start
+        names = {Path(str(it.get("path")).replace("\\", "/")).name for it in self.state["items"].values()
+                 if isinstance(it, dict) and it.get("kind") == "audio" and it.get("path")}
+        total = start = 0
+        files = []
+        for name in sorted(names):
+            fp = self.find_media(name)
+            if not fp:
+                continue
+            f = Path(fp)
+            try:
+                size = f.stat().st_size
+                px = self.proxy_ready(f) if self.proxy_worthy(f, size) else None
+                psize = px.stat().st_size if px else 0
+            except OSError:
+                continue
+            total += size
+            start += psize or size
+            files.append([name, size, psize])
+        self._media_size = (now, (total, len(files), start, files[:2000]), self.last_change)
+        return total, len(files), start, files[:2000]
 
     def add_chat(self, m):
         self.chat.append(m)
@@ -717,6 +725,11 @@ class Server:
         if rb.parse_server_code(title) or real or (looks and rb.parse_project_code(looks.group(0))):
             return ("that's a project/server code, not a title - to get into an existing project, "
                     "use 'Join with code...' in the launcher")
+        same = " ".join(title.split())[:80].lower()
+        if any(p.name.lower() == same for p in self.projects.values()):
+            # (pressing New project twice made two projects with one title, and two Discord posts)
+            return (f"there's already a project called '{' '.join(title.split())[:80]}' - open it from your "
+                    "project list, or join it with its invite; or give the new one another title")
         return None
 
     def deleted_root(self):
@@ -989,9 +1002,9 @@ class Server:
                 p = self.projects.get(q.get("id")) if isinstance(q, dict) else None
                 if p and hmac.compare_digest(str(q.get("mac", "")), self.mac(p.password, nonce)):
                     on = p.online()
-                    size, files, start = await asyncio.get_running_loop().run_in_executor(None, p.media_size)
+                    size, nfiles, start, files = await asyncio.get_running_loop().run_in_executor(None, p.media_size)
                     out[str(p.id)] = {"online": len(on), "names": on, "total": len(p.members()), "name": p.name,
-                                      "bytes": size, "files": files, "proxy_bytes": start}
+                                      "bytes": size, "files": nfiles, "proxy_bytes": start, "media": files}
                 elif p:
                     wrong += 1     # (each one is a guess at that project's code)
             if wrong:

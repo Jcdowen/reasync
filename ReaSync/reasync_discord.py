@@ -249,47 +249,47 @@ class DiscordBot:
     async def run(self):
         delay = 2
         updater = None
-        while True:
-            try:
-                self.state, self.error = "connecting", ""
-                code, me = await self.rest("GET", "/oauth2/applications/@me")
-                if code == 401:
-                    raise PermissionError("Discord says the bot token is wrong")
-                if code != 200:
-                    raise ConnectionError(f"Discord answered {code}: {(me or {}).get('message', '')}")
-                self.app_id = str(me["id"])
-                self.bot_name = (me.get("bot") or {}).get("username") or me.get("name") or "ReaSync"
-                self.cfg["app_id"] = self.app_id
-                await self.dress_up(me)
-                code, ch = await self.rest("GET", f"/channels/{self.cfg['channel']}")
-                if code in (403, 404):
-                    raise PermissionError("the bot can't see that channel - add it to your Discord server "
-                                          "(the invite link) and check the channel ID")
-                if code != 200:
-                    raise ConnectionError(f"couldn't read the channel ({code})")
-                self.guild_id = str(ch.get("guild_id") or "")
-                self.cfg["guild_id"] = self.guild_id
-                self.forum = ch.get("type") == 15     # a forum channel: each project is a post
-                self.save()
-                await self.register_commands()
-                if updater is None or updater.done():
-                    updater = asyncio.ensure_future(self.update_loop())
-                await self.gateway()
-                delay = 2
-            except asyncio.CancelledError:
-                if updater:
-                    updater.cancel()
-                raise
-            except PermissionError as e:
-                self.state, self.error = "error", str(e)
-                self.log(f"Discord: {e}")
-                await asyncio.sleep(60)
-            except (ConnectionError, OSError, WSClosed, ValueError, KeyError, asyncio.TimeoutError,
-                    asyncio.IncompleteReadError) as e:
-                self.state, self.error = "reconnecting", str(e) or type(e).__name__
-                self.log(f"Discord: {self.error} - reconnecting in {delay}s")
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 120)
+        try:
+            while True:
+                try:
+                    self.state, self.error = "connecting", ""
+                    code, me = await self.rest("GET", "/oauth2/applications/@me")
+                    if code == 401:
+                        raise PermissionError("Discord says the bot token is wrong")
+                    if code != 200:
+                        raise ConnectionError(f"Discord answered {code}: {(me or {}).get('message', '')}")
+                    self.app_id = str(me["id"])
+                    self.bot_name = (me.get("bot") or {}).get("username") or me.get("name") or "ReaSync"
+                    self.cfg["app_id"] = self.app_id
+                    await self.dress_up(me)
+                    code, ch = await self.rest("GET", f"/channels/{self.cfg['channel']}")
+                    if code in (403, 404):
+                        raise PermissionError("the bot can't see that channel - add it to your Discord server "
+                                              "(the invite link) and check the channel ID")
+                    if code != 200:
+                        raise ConnectionError(f"couldn't read the channel ({code})")
+                    self.guild_id = str(ch.get("guild_id") or "")
+                    self.cfg["guild_id"] = self.guild_id
+                    self.forum = ch.get("type") == 15     # a forum channel: each project is a post
+                    self.save()
+                    await self.register_commands()
+                    if updater is None or updater.done():
+                        updater = asyncio.ensure_future(self.update_loop())
+                    await self.gateway()
+                    delay = 2
+                except PermissionError as e:
+                    self.state, self.error = "error", str(e)
+                    self.log(f"Discord: {e}")
+                    await asyncio.sleep(60)
+                except (ConnectionError, OSError, WSClosed, ValueError, KeyError, asyncio.TimeoutError,
+                        asyncio.IncompleteReadError) as e:
+                    self.state, self.error = "reconnecting", str(e) or type(e).__name__
+                    self.log(f"Discord: {self.error} - reconnecting in {delay}s")
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 120)
+        finally:   # (however run() ends - a restart, even mid-reconnect - its channel updater goes with it)
+            if updater:
+                updater.cancel()
 
     async def dress_up(self, me):
         """The ReaSync logo as the application's icon and the bot's avatar (only where there's none).
@@ -441,7 +441,15 @@ class DiscordBot:
 
     async def sync_channel(self):
         """Each project is a thread (in a forum channel: a post) whose first message shows the project
-        and has the Request to join button. Requests and answers happen inside that thread."""
+        and has the Request to join button. Requests and answers happen inside that thread.
+        Only one runs at a time: two at once would each make a post for a new project."""
+        lock = self.__dict__.setdefault("_sync_lock", asyncio.Lock())
+        if lock.locked():
+            return
+        async with lock:
+            await self._sync_channel()
+
+    async def _sync_channel(self):
         if self.state != "online":
             return
         ch = self.cfg["channel"]
@@ -503,9 +511,10 @@ class DiscordBot:
                 self.posted[pid] = (h, now)
 
     async def reconcile(self, want):
-        """Make our list match what's really in the channel: a thread this bot made for a project but
-        never wrote down (the bot restarted halfway, say) is adopted; a second one for the same project
-        is deleted. Threads made by people are never touched."""
+        """Make our list match what's really in the channel, archived posts included (Discord archives a
+        quiet post after a day or so). A post the bot made but never wrote down (it restarted halfway, say)
+        is used again for its project, read from its Request to join button; a second post for a project
+        is deleted. Posts made by people are never touched."""
         self.reconciled = time.time()
         if not (self.guild_id and self.bot_user):
             return
@@ -513,33 +522,54 @@ class DiscordBot:
         if code != 200:
             return
         ch, threads = self.cfg["channel"], self.cfg.setdefault("threads", {})
+        found = list((res or {}).get("threads") or [])
+        before = ""
+        for _ in range(10):
+            c2, arch = await self.rest("GET", f"/channels/{ch}/threads/archived/public?limit=100"
+                                              + (f"&before={before}" if before else ""))
+            got = (arch or {}).get("threads") or [] if c2 == 200 else []
+            found += got
+            before = ((got[-1].get("thread_metadata") or {}).get("archive_timestamp") or "") if got else ""
+            if not (arch or {}).get("has_more") or not before:
+                break
+        mine = {str(t["id"]): t for t in found
+                if str(t.get("parent_id")) == ch and str(t.get("owner_id")) == self.bot_user}
         known = {t["thread"] for t in threads.values()}
-        missing = {}
+        names = {}      # projects without a post, by title (only for posts whose project can't be read)
         for pid, p in want.items():
             if pid not in threads:
-                missing.setdefault(p.name[:95] or f"Project {p.id}", pid)
-        mine = sorted((t for t in (res or {}).get("threads") or []
-                       if str(t.get("parent_id")) == ch and str(t.get("owner_id")) == self.bot_user),
-                      key=lambda t: int(t["id"]))
-        for t in mine:
-            tid = str(t["id"])
-            if tid in known:
+                names.setdefault(p.name[:95] or f"Project {p.id}", []).append(pid)
+        for tid in sorted(mine, key=int):      # (oldest first)
+            if tid in known:                   # a post we know is never moved to another project
                 continue
-            pid = missing.pop(t.get("name"), None)
-            if pid:
-                mid = tid if self.forum else None
-                if not mid:
-                    c2, msgs = await self.rest("GET", f"/channels/{tid}/messages?limit=10")
-                    mid = next((str(m["id"]) for m in reversed(msgs or []) if c2 == 200 and m.get("embeds")
-                                and str((m.get("author") or {}).get("id")) == self.bot_user), None)
-                if mid:
-                    threads[pid] = {"thread": tid, "message": mid, "name": t.get("name")}
-                    known.add(tid)
-                    self.posted.pop(pid, None)
-                    self.log(f"Discord: found the thread for '{t.get('name')}' again")
+            t = mine[tid]
+            # which project is it? its first message's Request to join button says ("join:<number>");
+            # several projects can share a title, so the title is only a fallback
+            mid, pid = (tid if self.forum else None), None
+            c2, msgs = await self.rest("GET", f"/channels/{tid}/messages?limit=10")
+            for m in reversed(msgs or [] if c2 == 200 else []):
+                if str((m.get("author") or {}).get("id")) != self.bot_user or not m.get("embeds"):
                     continue
-            await self.rest("DELETE", f"/channels/{tid}")
-            self.log(f"Discord: deleted a duplicate thread '{t.get('name')}'")
+                mid = str(m["id"])
+                for row in m.get("components") or []:
+                    for c in row.get("components") or []:
+                        cid = str(c.get("custom_id") or "")
+                        if cid.startswith("join:"):
+                            pid = cid[5:]
+                break
+            if pid is None and names.get(t.get("name")):
+                pid = names[t.get("name")][0]
+            if pid in want and pid not in threads and mid:
+                threads[pid] = {"thread": tid, "message": mid, "name": t.get("name")}
+                known.add(tid)
+                if pid in (names.get(t.get("name")) or []):
+                    names[t.get("name")].remove(pid)
+                self.posted.pop(pid, None)
+                self.log(f"Discord: found the post for '{t.get('name')}' (#{pid}) again")
+                continue
+            # a second post for a project that has one, or for one that's gone: it goes
+            code, _ = await self.rest("DELETE", f"/channels/{tid}")
+            self.log(f"Discord: deleted a duplicate post '{t.get('name')}'" + ("" if code in (200, 204, 404) else f" - couldn't ({code})"))
         self.save()
 
     async def make_thread(self, ch, name, body):

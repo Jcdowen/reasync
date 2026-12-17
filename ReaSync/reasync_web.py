@@ -15,7 +15,10 @@ import os
 import secrets
 import shutil
 import socket
+import threading
 import time
+import zipfile
+from pathlib import Path
 from urllib.parse import parse_qs
 
 SESSION_HOURS = 12
@@ -204,6 +207,8 @@ class WebUI:
                 return await self.upload(reader, writer, path, headers, n)
             if method == "POST" and path.split("?", 1)[0] == "/api/update":
                 return await self.upload_update(reader, writer, headers, n)
+            if method == "GET" and path.split("?", 1)[0] == "/api/download":
+                return await self.download(writer, path, headers)
             if n > MAX_BODY:
                 return await self.send(writer, 413, "text/plain", b"too big")
             body = await asyncio.wait_for(reader.readexactly(n), 10) if n else b""
@@ -226,6 +231,62 @@ class WebUI:
                 "connect-src 'self'; img-src data:; form-action 'self'; frame-ancestors 'none'", *extra]
         writer.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + body)
         await writer.drain()
+
+    async def download(self, writer, path, headers):
+        """The project's whole folder on the server as a zip (state, history, restore points, chat, audio),
+        streamed as it's made - nothing is copied on the server first. Proxies are left out (rebuilt any time)."""
+        if not self.authed(headers):
+            return await self.send(writer, 401, "text/plain", b"log in first")
+        try:
+            pid = int((parse_qs(path.partition("?")[2]).get("id") or ["x"])[0])
+        except ValueError:
+            pid = None
+        p = self.srv.projects.get(pid)
+        if p is None:
+            return await self.send(writer, 404, "text/plain", b"no such project")
+        try:
+            p.save(force=True)
+        except OSError:
+            pass
+        root = Path(p.folder)
+        files = []
+        for f in sorted(root.rglob("*")):
+            rel = f.relative_to(root)
+            if f.is_file() and rel.parts[0] != "proxies" and not f.name.endswith((".part", ".tmp")):
+                files.append((f, rel.as_posix()))
+        safe = "".join(c if c.isalnum() or c in " -_." else "_" for c in p.name).strip() or f"project-{p.id}"
+        head = ["HTTP/1.1 200 OK", "Content-Type: application/zip",
+                f'Content-Disposition: attachment; filename="{safe}.zip"', "Connection: close", "Cache-Control: no-store",
+                "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer"]
+        writer.write(("\r\n".join(head) + "\r\n\r\n").encode("latin-1"))
+        await writer.drain()
+        loop = asyncio.get_running_loop()
+        self.srv.log_web(f"dashboard: downloading project #{p.id} '{p.name}' as a zip ({len(files)} files)")
+
+        class Out:   # a write-only stream into the socket (zipfile copes with no seek); waits while it's full
+            def write(self, b):
+                b = bytes(b)
+
+                async def put():
+                    writer.write(b)
+                    await writer.drain()
+                asyncio.run_coroutine_threadsafe(put(), loop).result(300)
+                return len(b)
+
+            def flush(self):
+                pass
+
+        def make():
+            with zipfile.ZipFile(Out(), "w", allowZip64=True) as z:
+                for f, rel in files:
+                    audio = f.suffix.lower() in (".wav", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".opus", ".m4a", ".w64")
+                    z.write(f, f"{safe}/{rel}", compress_type=zipfile.ZIP_STORED if audio else zipfile.ZIP_DEFLATED)
+        t0 = time.time()
+        try:
+            await loop.run_in_executor(None, make)
+            self.srv.log_web(f"dashboard: project #{p.id} downloaded in {time.time() - t0:.0f}s")
+        except Exception as e:   # (the browser cancelled, or a file vanished)
+            self.srv.log_web(f"dashboard: download of project #{p.id} stopped: {e!r}")
 
     async def json_reply(self, writer, obj, code=200):
         await self.send(writer, code, "application/json", json.dumps(obj).encode())
@@ -275,9 +336,11 @@ class WebUI:
                 title = str(req.get("title") or "").strip()[:80]
                 if not title:
                     return await self.json_reply(writer, {"error": "give the project a title"}, 400)
-                if self.srv.title_problem(title):
+                problem = self.srv.title_problem(title)
+                if problem:
                     return await self.json_reply(writer, {"error": "That's a project code, not a title. "
-                                                          "Give the new project a name."}, 400)
+                                                          "Give the new project a name." if "code" in problem.split(" - ")[0]
+                                                          else problem[0].upper() + problem[1:] + "."}, 400)
                 p = self.srv.new_project(title, "web dashboard")
                 await self.refresh_sizes(force=True)
                 return await self.json_reply(writer, {"id": p.id, "name": p.name, "code": self.srv.code_for(p)})
@@ -465,6 +528,7 @@ tr:last-child td{border-bottom:0}
 .srvcode{display:flex;gap:10px;align-items:center;background:var(--card);border-radius:12px;padding:12px 16px;margin-bottom:22px;flex-wrap:wrap}
 #msg{min-height:20px;color:#8fd18f}.name{font-weight:600;font-size:15px}
 .link{background:none;padding:0 4px;color:var(--mute);font-size:12px}
+a.link{text-decoration:none}
 .dcard{background:var(--card);border-radius:12px;padding:14px 16px;max-width:900px;margin-bottom:8px}
 .tablewrap{overflow-x:auto;margin-bottom:8px}.good{color:#6fd36f}.ok{color:#e8c34a}.bad{color:#ff6a60}
 .spark{display:block}.num{font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -580,6 +644,7 @@ function draw(){if(!S)return;
  $('rows').replaceChildren(...ps.map(p=>el('tr',null,
   el('td',null,el('div',null,el('span',{class:'name'},p.name),' ',p.people.length?el('span',{class:'live'},'LIVE'):null,
      el('button',{class:'link',title:'Rename',onclick:()=>rename(p)},'rename'),
+     el('a',{class:'link',href:'/api/download?id='+p.id,title:'Download the whole project folder (audio, history, restore points, chat) as a zip'},'download'),
      (!p.tracks&&!p.items&&!p.media&&!p.people.length&&!p.upload)?el('button',{class:'link',title:'Delete this empty project',onclick:()=>del(p)},'delete'):null,
      (S.discord&&S.discord.configured)?el('button',{class:'link',title:p.on_discord?'Take it off the Discord channel':'List it on the Discord channel',
        onclick:()=>listOnDiscord(p,!p.on_discord)},p.on_discord?'hide from Discord':'show on Discord'):null),

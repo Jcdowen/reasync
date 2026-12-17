@@ -116,19 +116,32 @@ def safe_name(s):
     return out or "Session"
 
 
-AUDIO_EXT = {".wav", ".mp3", ".flac", ".ogg", ".aif", ".aiff", ".m4a", ".opus", ".wv", ".mid", ".midi"}
 
 
-def local_media_bytes(name):
-    """How much audio of this project is already on this PC (its session folder)."""
-    total = 0
+def download_needed(name, media, full_res):
+    """What opening this project would download, file by file against its session folder here:
+    (to download now, to download for full-res). media: the server's [[name, size, proxy_size], ...]."""
+    have, folder = {}, sessions_root() / safe_name(name)
     try:
-        for f in (sessions_root() / safe_name(name)).rglob("*"):
-            if f.suffix.lower() in AUDIO_EXT and f.is_file():
-                total += f.stat().st_size
+        for f in folder.rglob("*"):
+            if f.is_file():
+                have[f.name.lower()] = f.stat().st_size
     except OSError:
         pass
-    return total
+    now = full = 0
+    for entry in media:
+        try:
+            fname, size, psize = str(entry[0]), int(entry[1]), int(entry[2] or 0)
+        except (TypeError, ValueError, IndexError):
+            continue
+        if fname.lower() in have:          # (the original is here)
+            continue
+        full += size
+        if full_res or not psize:
+            now += size
+        elif (fname + ".proxy.opus").lower() not in have:
+            now += psize
+    return now, full
 
 
 def write_transfer_settings(cfg):
@@ -1702,9 +1715,12 @@ def serve():
             fr = {}
         for code, v in merged.items():   # (what's already here, to tell what joining would download)
             if "bytes" in v and code in names:
-                v["local_bytes"] = local_media_bytes(names[code])
                 prj = rb.parse_project_code(code)
                 v["full_res"] = bool(isinstance(fr, dict) and prj and fr.get(str(prj[0])))
+                if isinstance(v.get("media"), list):   # (servers 1.4.1+: exact, file by file)
+                    v["todo"], v["full_todo"] = download_needed(names[code], v["media"], v["full_res"])
+                    v["proxied"] = any(isinstance(e, list) and len(e) > 2 and e[2] for e in v["media"])
+                    del v["media"]
         return {"online": sum(v["online"] or 0 for v in by.values()), "projects": merged, "servers": by}
 
     upd = {"from": None}
