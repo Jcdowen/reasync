@@ -55,6 +55,12 @@ try:
                and all(v["online"] is not None for v in pr["servers"].values()) and len(pr["projects"]) == 4))
     inv = call("invite", code=b1)["result"]
     ok.append(("the invite has its own server's code", st["servers"][1]["code"] in inv))
+    r = call("new_project", name="Copy fails", server=st["servers"][1]["code"], rpp=f"{ROOT}/missing/Song.rpp")
+    have = [p for p in call("state")["result"]["projects"] if p["name"] == "Copy fails"]
+    ok.append(("a new project whose copy fails is still on your list (trying again won't make a second)",
+               not r["ok"] and len(have) == 1 and "in your list" in json.dumps(r)))
+    r = call("new_project", name="copy  FAILS", server=st["servers"][1]["code"])
+    ok.append(("...and the server refuses a second project with the same title", not r["ok"] and "already" in json.dumps(r)))
     srvB.terminate(); srvB.wait()
     pr = call("presence")["result"]
     ok.append(("one server down: the other still answers", pr["servers"][st["servers"][0]["code"]]["online"] is not None

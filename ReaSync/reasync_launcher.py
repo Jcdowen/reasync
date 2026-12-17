@@ -1658,13 +1658,20 @@ def serve():
         scfg = for_server(cfg, where)
         pname, code = create_project(scfg, name, cfg.get("username", ""))
         proj = {"name": pname, "code": code, "last": 0, "server": where}
-        rpp = a.get("rpp") or ""
-        if rpp:
-            n, _ = import_plan(rpp)
-            import_project(rpp, pname, lambda k: progress(f"Copying the project... {k}/{n} files"))
+        # (on your list the moment the server has it: before, a copy that went wrong left the project on the
+        # server but not on your list, and trying again made the same project a second and third time)
         with cfg_lock:
             cfg["projects"].append(proj)
             save_config(cfg)
+        rpp = a.get("rpp") or ""
+        if rpp:
+            try:
+                n, _ = import_plan(rpp)
+                import_project(rpp, pname, lambda k: progress(f"Copying the project... {k}/{n} files"))
+            except (OSError, ValueError) as e:
+                raise ValueError(f'"{pname}" was made and is in your list, but copying the saved project into it '
+                                 f"didn't work: {e}. You can open it as an empty project, or delete it "
+                                 "on the dashboard") from e
         return {"name": pname, "code": code, "invite": invite_text(scfg, proj), "imported": bool(rpp)}
 
     def plan(a, progress):
