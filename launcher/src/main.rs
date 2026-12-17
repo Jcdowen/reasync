@@ -62,6 +62,8 @@ struct State {
     discord_user: String,
     color: String,
     offer_install: bool,
+    /// the Program Files copy's version, when it's older than this one ("" otherwise)
+    stale_install: String,
     transfers_paused: bool,
     upload_limit_kbps: u64,
 }
@@ -916,6 +918,24 @@ impl App {
             });
         });
         ui.add_space(4.0);
+        let stale = self.st.as_ref().map(|s| s.stale_install.clone()).unwrap_or_default();
+        if !stale.is_empty() {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(60, 52, 30))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!(
+                            "Your Start menu and desktop open an older ReaSync ({stale}, in Program Files)")).color(WARN));
+                        if ui.button("Update it").on_hover_text("Bring it up to this version (Windows asks for permission), then use it").clicked() {
+                            self.call_busy("update_install", json!({}), Pending::Install,
+                                           "Updating the installed ReaSync... Windows will ask for permission.");
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
         if let Some((ver, missing)) = self.update.clone() {
             egui::Frame::new()
                 .fill(Color32::from_rgb(60, 52, 30))
@@ -1187,6 +1207,12 @@ impl App {
                 let live = on && st.live;
                 if st.paused && on {
                     ui.label(RichText::new("Sync is paused - your edits aren't sent").strong().color(WARN));
+                }
+                if st.compare > 0 && on {
+                    ui.label(RichText::new(format!(
+                        "Waiting for you: {} track(s) differ from the server. Pick which version to keep in REAPER's \
+                         \"pick which version to keep\" window - nothing syncs until you do.", st.compare))
+                        .strong().color(WARN));
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled(live, egui::Button::new("Push my project"))
@@ -1998,6 +2024,10 @@ fn main() -> eframe::Result {
         .with_min_inner_size([680.0, 460.0]);
     if let Some(i) = icon() {
         vp = vp.with_icon(std::sync::Arc::new(i));
+    }
+    // an old copy (a download, an old shortcut) opens the installed ReaSync instead, if that's up to date
+    if link::hand_to_installed() {
+        return Ok(());
     }
     // one launcher window: a second one (e.g. a clicked reasync:// link) hands over to it and quits
     let base = link::base_dir();

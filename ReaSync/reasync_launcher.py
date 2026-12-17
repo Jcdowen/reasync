@@ -27,6 +27,7 @@ sys.path.insert(0, str(HERE))
 import reasync_bridge as rb  # noqa: E402
 
 PF_DIR = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "ReaSync"
+WINDOWS = os.name == "nt"   # (the tests turn it on to check the Program Files logic anywhere)
 
 
 def _base():
@@ -846,7 +847,110 @@ def running_installed():
 
 def installed_launcher():
     p = PF_DIR / "reasync_launcher.py"
-    return p if os.name == "nt" and p.exists() else None
+    return p if WINDOWS and p.exists() else None
+
+
+def installed_version():
+    """The Program Files copy's version ((0,) when there's none)."""
+    return file_version(PF_DIR / "reasync_bridge.py") if installed_launcher() else (0,)
+
+
+def stale_install():
+    """The Program Files copy's version when it's older than this copy (its shortcuts would open an old
+    ReaSync), else ""."""
+    if not WINDOWS or running_installed() or not installed_launcher():
+        return ""
+    theirs = installed_version()
+    if theirs >= rb.version_tuple(rb.VERSION):
+        return ""
+    return ".".join(str(x) for x in theirs)
+
+
+def update_installed(files=None):
+    """Bring the Program Files copy up to this one (Windows asks for permission). Returns (ok, message)."""
+    if files is None:
+        files = {n: (HERE / n).read_bytes() for n in rb.platform_files() if (HERE / n).is_file()}
+    launcher_log(f"updating the installed copy in {PF_DIR} to {files_version(files)}")
+    return apply_update(files, PF_DIR)
+
+
+SWEEP_EXTRA = ["ReaSync - move 0.3 users.bat", "ReaSync.exe.old", "reasync_migrate.py"]
+
+
+def sweepable(folder):
+    """True for an old copy of ReaSync that may be removed: one that ran (or took the links) before, isn't
+    the installed one or this one, isn't in REAPER's Scripts, the temp folder or a git checkout (the
+    developer's), and isn't newer than the installed copy."""
+    try:
+        folder = Path(folder).resolve()
+        if not (folder / "reasync_bridge.py").is_file() or not (folder / "reasync_launcher.py").is_file():
+            return False
+        if os.path.samefile(folder, HERE) or (PF_DIR.exists() and os.path.samefile(folder, PF_DIR)):
+            return False
+    except OSError:
+        return False
+    if folder.parent.name.lower() == "scripts" or (folder / "install.json").exists():
+        return False
+    try:
+        folder.relative_to(Path(tempfile.gettempdir()).resolve())
+        return False
+    except ValueError:
+        pass
+    if any((d / ".git").exists() for d in [folder, *folder.parents]):
+        return False
+    return file_version(folder / "reasync_bridge.py") <= installed_version()
+
+
+def sweep_copy(folder):
+    """Remove an old copy's ReaSync files (and the folder, once empty). True when it's gone."""
+    folder = Path(folder)
+    ok = True
+    for name in list(rb.UPDATE_FILES) + SWEEP_EXTRA:
+        f = folder / name
+        try:
+            if f.is_file():
+                f.unlink()
+        except OSError:
+            ok = False   # (a ReaSync.exe that's still running: next time)
+    for d in (".reasync_backup", "__pycache__"):
+        if (folder / d).is_dir():
+            shutil.rmtree(folder / d, ignore_errors=True)
+    try:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+    except OSError:
+        pass
+    launcher_log(f"removed the old ReaSync copy in {folder}" if ok else f"couldn't remove all of {folder} yet")
+    return ok
+
+
+def remember_copy(cfg):
+    """Note where this (not installed) copy is, so the installed one can tidy it away later."""
+    if not WINDOWS or running_installed():
+        return False
+    here = str(HERE)
+    copies = cfg.setdefault("copies", [])
+    if here in copies:
+        return False
+    copies.append(here)
+    del copies[:-20]
+    return True
+
+
+def sweep_copies(cfg):
+    """Run by the installed copy: remove the old copies that ran before. Returns the folders removed."""
+    if not WINDOWS or not running_installed():
+        return []
+    gone, keep = [], []
+    for c in cfg.get("copies", []):
+        if not Path(c).exists():
+            continue
+        if sweepable(c) and sweep_copy(c):
+            gone.append(c)
+        elif Path(c, "reasync_bridge.py").exists():
+            keep.append(c)
+    cfg["copies"] = keep
+    return gone
 
 
 def pythonw_path():
@@ -1557,9 +1661,27 @@ def run_gui(cfg, reaper_path, want_install=False, install_res=None):
 EXE = HERE / "ReaSync.exe"
 
 
+def linked_folder():
+    """The folder whose ReaSync.exe reasync:// links open now (an older copy's, perhaps), or ""."""
+    if os.name != "nt":
+        return ""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\reasync\shell\open\command") as k:
+            cmd = winreg.QueryValueEx(k, "")[0]
+    except OSError:
+        return ""
+    exe = cmd.split('"')[1] if cmd.startswith('"') else cmd.split(" ")[0]
+    return str(Path(exe).parent) if exe else ""
+
+
 def register_links(exe=None):
-    """Makes reasync:// links (Open project on Discord and the dashboard) open this ReaSync.exe.
-    Per user (HKCU), so no admin rights; done each time the launcher starts, so it follows the install."""
+    """Makes reasync:// links (Open project on Discord and the dashboard) open this ReaSync.exe (the
+    installed one's, when that's at least as new). Per user (HKCU), so no admin rights; done each time the
+    launcher starts, so it follows the install."""
+    if exe is None and not running_installed() and (PF_DIR / "ReaSync.exe").is_file() \
+            and installed_version() >= rb.version_tuple(rb.VERSION):
+        exe = PF_DIR / "ReaSync.exe"
     exe = Path(exe or EXE)
     if os.name != "nt" or not exe.is_file() or os.environ.get("REASYNC_NO_LINKS"):   # (tests set it)
         return False
@@ -1628,6 +1750,7 @@ def serve():
                 "offer_install": os.name == "nt" and not running_installed() and not installed_launcher()
                 and cfg.get("install_declined") != rb.VERSION,
                 "reasync_running": reasync_running(),
+                "stale_install": stale_install(),
                 "transfers_paused": bool(cfg.get("transfers_paused")),
                 "upload_limit_kbps": int(cfg.get("upload_limit_kbps") or 0)}
 
@@ -1889,6 +2012,12 @@ def serve():
         if not ok:
             raise ConnectionError(msg)
         launcher_log(f"updated to ReaSync {ver} from the launcher")
+        if os.name == "nt" and not running_installed() and installed_launcher():
+            # the Start menu and desktop open the installed copy: it gets the same version (no old ones left)
+            progress("Updating the installed copy too... Windows will ask for permission.")
+            ok2, msg2 = update_installed(files)
+            if not ok2:
+                launcher_log(f"the installed copy wasn't updated: {msg2}")
         last = max(cfg["projects"], key=lambda p: p.get("last", 0), default=None)
         if reasync_running() and last:   # ReaSync in REAPER restarts on the new version
             try:
@@ -1920,6 +2049,20 @@ def serve():
             start_installed(cfg.get("reaper", ""))
             return {"message": msg, "exe": ""}
         return {"message": msg, "exe": str(exe)}
+
+    def update_install(a, progress):
+        """The Program Files copy is older than this one: bring it up to date, then open it instead."""
+        with cfg_lock:
+            if remember_copy(cfg):   # (so the installed copy tidies this one away)
+                save_config(cfg)
+        if not stale_install():
+            return {"message": "", "exe": str(PF_DIR / "ReaSync.exe")}
+        progress("Updating the installed ReaSync... Windows will ask for permission.")
+        ok, msg = update_installed()
+        if not ok:
+            raise ConnectionError(msg or "the installed copy wasn't updated")
+        exe = PF_DIR / "ReaSync.exe"
+        return {"message": msg, "exe": str(exe) if exe.is_file() else ""}
 
     def test_server(a, progress):
         code = server_key(a.get("server"))
@@ -1966,7 +2109,8 @@ def serve():
             "presence": presence_, "check_update": check_update_, "update": update, "discord_link": link,
             "install": install, "looks_like_code": is_code, "test_server": test_server,
             "transfers": transfers, "restore_points": restore_points, "restore": restore,
-            "backup": backup, "delete": delete, "open_link": open_link}
+            "backup": backup, "delete": delete, "open_link": open_link,
+            "update_install": update_install}
 
     def run(req):
         rid = req.get("id")
@@ -1987,6 +2131,19 @@ def serve():
 
     launcher_log(f"helper for ReaSync.exe started (ReaSync {rb.VERSION})")
     threading.Thread(target=register_links, daemon=True).start()
+
+    def tidy():
+        time.sleep(5)   # (an old copy that handed over to this one is still closing)
+        with cfg_lock:
+            changed = remember_copy(cfg)
+            linked = linked_folder()
+            if linked and running_installed() and linked not in cfg.setdefault("copies", []):
+                cfg["copies"].append(linked)
+            before = list(cfg.get("copies", []))
+            sweep_copies(cfg)
+            if changed or cfg.get("copies", []) != before:
+                save_config(cfg)
+    threading.Thread(target=tidy, daemon=True).start()
     for line in sys.stdin:
         try:
             req = json.loads(line)
@@ -2042,7 +2199,8 @@ def main():
         theirs = file_version(Path(a.newer_than) / "reasync_bridge.py")
         sys.exit(0 if mine >= theirs else 1)
     # an older copy started (old shortcut, old download): open the installed ReaSync instead
-    if os.name == "nt" and not running_installed() and installed_launcher() and not a.install:
+    if os.name == "nt" and not running_installed() and installed_launcher() and not a.install \
+            and installed_version() >= rb.version_tuple(rb.VERSION):
         start_installed(a.reaper)
         return
     try:

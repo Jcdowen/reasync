@@ -111,6 +111,8 @@ Unzip ReaSync and run **`ReaSync Setup.bat`**, with REAPER closed. It finds REAP
 
 From then on, open ReaSync from the **Start menu** or the **desktop**. Updates are announced by the server and downloaded from GitHub. Because the files live in Program Files, Windows asks for permission when you click **Update now** (or **Update & restart** in REAPER).
 
+There's only ever one ReaSync in use: the one in Program Files. If you start an old copy (an unzipped download, an old shortcut), it opens the installed one instead. If the installed one is the older of the two, the launcher says so and **Update it** brings it up to date (an update from an old copy updates the installed one too). Once the installed one runs, it removes the old copies that were used before: only ReaSync's own files, and the folder only if nothing else is in it.
+
 If you already have an older ReaSync, the launcher offers to install it properly the next time you open it.
 
 The ReaSync window has four tabs:
@@ -201,7 +203,7 @@ The undo or redo syncs to everyone like any other edit. The actions *ReaSync - U
 (Versions 1.0 to 1.2 bound Ctrl+Z to ReaSync. The launcher removes that binding the next time it runs while REAPER is closed.)
 
 ### Per-track versions: after a crash or working offline
-ReaSync remembers, for every track, which version you have and whether you've changed it without the server confirming (*unsent*). This is saved on disk, so it survives a crash. When you reconnect, or after a crash, ReaSync compares every track with the server's copy. If any differ, it pops up a **comparison** window in the middle of the screen (*Mine: 4 items, 14:22 (unsent)* vs *Server: 5 items, 14:30 by Bob*) and lets you pick per track. It scrolls when there are many tracks, and the buttons stay at the bottom. If you close it before choosing, it comes back, because nothing syncs until it's settled. Afterwards the ReaSync window goes back to where it was. Your newer unsent edits are pre-selected as *mine*, and tracks only someone else changed as *the server's*. Nothing changes until you press **Apply my choices** (or **Use the server's for all**). Other people's edits wait meanwhile.
+ReaSync remembers, for every track, which version you have and whether you've changed it without the server confirming (*unsent*). This is saved on disk, so it survives a crash. When you reconnect, or after a crash, ReaSync compares every track with the server's copy. If any differ, it pops up a **comparison** window in the middle of the screen (*Mine: 4 items, 14:22 (unsent)* vs *Server: 5 items, 14:30 by Bob*) and lets you pick per track. It scrolls when there are many tracks, and the buttons stay at the bottom. If you close it before choosing, it comes back, because nothing syncs until it's settled. Afterwards the ReaSync window goes back to where it was. Your newer unsent edits are pre-selected as *mine*, and tracks only someone else changed as *the server's*. Nothing changes until you press **Apply my choices** (or **Use the server's for all**). Other people's edits wait meanwhile, and the launcher's Chat & progress tab says *Waiting for you* so the window can't be missed behind REAPER. If none of the tracks that differ has an edit of yours (only other people changed them), there's nothing of yours to keep: ReaSync loads the server's version without asking.
 
 The first person into an empty project uploads their open project, which becomes the shared version.
 

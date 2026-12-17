@@ -19,7 +19,7 @@
 local r = reaper
 local K = {}   -- constants
 local open_panel
-local VERSION = "1.4.6"   -- must match reasync_bridge.py
+local VERSION = "1.4.7"   -- must match reasync_bridge.py
 
 ---------------------------------------------------------------------------
 -- Paths (must match the bridge's --dir; default is <REAPER resource>/ReaSync)
@@ -1502,6 +1502,24 @@ local function track_sig(trk, items)
   return t .. "|" .. table.concat(its, "|")
 end
 
+function K.nothing_to_keep(rows)
+  for _, row in ipairs(rows) do
+    if row.choice ~= "server" or row.mine_dirty or row.mine_only or row.mine_deleted then return false end
+  end
+  return true
+end
+-- which item fields differ (for the log: a difference that keeps coming back needs to be seen)
+function K.sig_diff(a, b)
+  local out = {}
+  for _, k in ipairs({ "pos", "len", "mute", "vol", "color", "kind", "name", "soffs", "rate", "path", "owner", "notes", "midi" }) do
+    local x, y = a[k], b[k]
+    if k == "path" then x, y = x and basename(x), y and basename(y) end
+    if k == "color" then x, y = (x ~= 0) and x or nil, (y ~= 0) and y or nil end
+    if x ~= y then out[#out + 1] = k end
+  end
+  return table.concat(out, ",")
+end
+
 local function build_compare(full)
   local s = snapshot(true)
   local srv_t, srv_i = {}, {}
@@ -1521,6 +1539,20 @@ local function build_compare(full)
     local lsig = track_sig(lt, loc_i[g] or {})
     local ssig = st_ and track_sig(st_, srv_i[g] or {}) or nil
     if lsig ~= ssig then
+      local why = {}
+      if not st_ then why[1] = "not on the server"
+      else
+        if lt.name ~= st_.name or lt.color ~= st_.color or lt.depth ~= st_.depth then why[1] = "track" end
+        local by = {}
+        for _, it in ipairs(srv_i[g] or {}) do by[it.guid] = it end
+        for _, it in ipairs(loc_i[g] or {}) do
+          local o = by[it.guid]
+          if not o then why[#why + 1] = "item only here"
+          else local d = K.sig_diff(it, o); if d ~= "" then why[#why + 1] = "item " .. d end; by[it.guid] = nil end
+        end
+        if next(by) then why[#why + 1] = "item only on the server" end
+      end
+      rlog("  differs: %s (%s)", lt.name ~= "" and lt.name or g, table.concat(why, "; "))
       local m = localmeta[g] or {}
       local sv = (full.trev or {})[g] or {}
       local choice = "server"
@@ -1607,6 +1639,12 @@ local function handle_ops(ops, from, touched)
       return
     end
     local rows = build_compare(full)
+    if #rows > 0 and K.nothing_to_keep(rows) then
+      -- none of the differing tracks has an edit of mine the server doesn't (nothing changed here offline):
+      -- the server's version is the right one, so take it without asking (the question used to block sync)
+      rlog("my copy differs from the server on %d track(s), none edited here since - taking the server's", #rows)
+      rows = {}
+    end
     if #rows > 0 then
       ui.compare = { full = full, rows = rows, from = from }
       rlog("my copy differs from the server on %d track(s) - waiting for the user to choose", #rows)
@@ -2684,7 +2722,7 @@ function K.publish_ui()
               others = 0, unread = chat.unread, paused = ui.paused and true or false, msg = ui.msg,
               full_res = K.full_res(), proxies = ui.proxies or 0, progress = json.array({}), recording = json.array({}),
               people = json.array({}), feed = json.array({}), chat = json.array({}), tracks = json.array({}),
-              tcp_note = tcp_note }
+              tcp_note = tcp_note, compare = ui.compare and #ui.compare.rows or 0 }
   local names = {}
   for who in pairs(people) do names[#names + 1] = who end
   table.sort(names)

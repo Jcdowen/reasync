@@ -45,6 +45,8 @@ pub struct UiState {
     pub others: u64,
     pub unread: u64,
     pub paused: bool,
+    /// tracks waiting in REAPER's "pick which version to keep" pop-up (nothing syncs until it's answered)
+    pub compare: u64,
     /// ReaSync's latest message in REAPER (e.g. "Requested the server's project")
     pub msg: Option<String>,
     /// Full-res audio on for this project, and how many takes play proxies (1.4.0+)

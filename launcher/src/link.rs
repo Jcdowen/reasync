@@ -17,6 +17,39 @@ pub fn base_dir() -> PathBuf {
     appdata.join("REAPER").join("ReaSync")
 }
 
+/// The ReaSync version in a folder (its reasync_bridge.py's VERSION line), e.g. [1, 4, 7].
+pub fn folder_version(dir: &Path) -> Vec<u32> {
+    let text = std::fs::read_to_string(dir.join("reasync_bridge.py")).unwrap_or_default();
+    text.lines()
+        .find(|l| l.starts_with("VERSION = "))
+        .and_then(|l| l.split('"').nth(1))
+        .map(|v| v.split('.').map(|x| x.parse().unwrap_or(0)).collect())
+        .unwrap_or_default()
+}
+
+/// Started from a copy that isn't the installed one (an old download, an old shortcut)? If the copy in
+/// Program Files is at least as new, start that one instead (same arguments) and say so: there's only
+/// ever one ReaSync in use, the one the Start menu opens.
+pub fn hand_to_installed() -> bool {
+    if std::env::var_os("REASYNC_NO_LINKS").is_some() || std::env::var_os("REASYNC_PORTABLE").is_some() {
+        return false;
+    }
+    let Some(pf) = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("ReaSync")) else { return false };
+    let Some(here) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) else { return false };
+    let exe = pf.join("ReaSync.exe");
+    if !exe.is_file() {
+        return false;
+    }
+    let same = match (std::fs::canonicalize(&here), std::fs::canonicalize(&pf)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => true,
+    };
+    if same || folder_version(&pf) < folder_version(&here) {
+        return false;
+    }
+    std::process::Command::new(&exe).args(std::env::args().skip(1)).current_dir(&pf).spawn().is_ok()
+}
+
 fn inbox(base: &Path) -> PathBuf {
     base.join("open_link.txt")
 }
@@ -75,6 +108,17 @@ pub fn take_handed(base: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_folder_versions() {
+        let d = std::env::temp_dir().join(format!("rs-ver-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("reasync_bridge.py"), "x = 1\nVERSION = \"1.4.10\"   # bump\n").unwrap();
+        assert_eq!(folder_version(&d), vec![1, 4, 10]);
+        assert!(folder_version(&d) > vec![1, 4, 9]);
+        assert!(folder_version(&d.join("nope")) < vec![1, 3, 6]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn link_from_args() {

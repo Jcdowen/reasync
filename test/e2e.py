@@ -987,6 +987,19 @@ try:
           item_pos(C, "Keys") == item_pos(A, "Keys") and "135" not in item_pos(C, "Keys"), (item_pos(C, "Keys"), item_pos(A, "Keys")))
     same("V8. everyone identical")
 
+    # only others changed things while she was away: nothing of hers to keep, so no question (it used to
+    # sit unanswered behind REAPER and hold up all syncing)
+    carol_bridge.terminate(); carol_bridge.wait()
+    ticks(6.5)
+    B.run('for _, it in ipairs(M.P.items) do if it.track.name == "Perc" and math.floor(it.pos) == 44 then it.pos = 48 end end; M.P.cc = M.P.cc + 1')
+    ticks(2)
+    procs[2] = carol_bridge = bridge("Carol", "join", code)
+    ticks(4)
+    check("V9. reconnecting with no edits of her own: no comparison, the server's version just loads",
+          C.run("return tostring(REASYNC_TEST.compare())") == "nil" and "48" in item_pos(C, "Perc"),
+          (C.run("return tostring(REASYNC_TEST.compare())"), item_pos(C, "Perc")))
+    same("V9. everyone identical")
+
     # ================= the server is the source of truth, and survives restarts =================
     server.terminate(); server.wait()
     ticks(7)
