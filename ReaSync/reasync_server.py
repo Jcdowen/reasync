@@ -139,6 +139,19 @@ def atomic_write(path: Path, text: str):
 # ---------------------------------------------------------------------------
 # A project: its state (the truth), per-track revisions, history and audio
 # ---------------------------------------------------------------------------
+def peer_addr(writer):
+    """Who's connected: (ip, port), with an IPv4 address that came in over the IPv6 listener
+    (::ffff:1.2.3.4) shown as plain IPv4, so the dashboard, home/internet and the wrong-code
+    limit all see one address per computer."""
+    addr = writer.get_extra_info("peername")
+    if not addr:
+        return None
+    ip = str(addr[0])
+    if ip.lower().startswith("::ffff:") and "." in ip:
+        ip = ip[7:]
+    return (ip,) + tuple(addr[1:2])
+
+
 class Project:
     def __init__(self, folder: Path):
         self.folder = folder
@@ -956,7 +969,7 @@ class Server:
 
     # ----- connections -----
     async def on_client(self, reader, writer):
-        addr = writer.get_extra_info("peername")
+        addr = peer_addr(writer)
         ip = (addr or ("?",))[0]
         if self.auth_blocked(ip) or self.preauth.get(ip, 0) >= PREAUTH_PER_IP:
             try:
@@ -1036,9 +1049,9 @@ class Server:
     async def admin(self, reader, writer, hello, nonce):
         """The launcher's 'New project': anyone with the server code may create one."""
         if not hmac.compare_digest(str(hello.get("key_mac", "")), self.mac(self.admin_key.encode(), nonce)):
-            self.auth_failed((writer.get_extra_info("peername") or ("?",))[0])
+            self.auth_failed((peer_addr(writer) or ("?",))[0])
             await self.send_raw(writer, {"type": "error", "error": "wrong server code"})
-            log("rejected a request with a wrong server code from", writer.get_extra_info("peername"))
+            log("rejected a request with a wrong server code from", peer_addr(writer))
             await asyncio.sleep(1)   # slow down guessing
             writer.close()
             return
@@ -1081,13 +1094,13 @@ class Server:
                 elif p:
                     wrong += 1     # (each one is a guess at that project's code)
             if wrong:
-                self.auth_failed((writer.get_extra_info("peername") or ("?",))[0], wrong)
+                self.auth_failed((peer_addr(writer) or ("?",))[0], wrong)
             await self.send_raw(writer, {"type": "presence", "online": len(everyone), "projects": out})
         elif hello.get("action") in ("delete_project", "backup"):
             q = hello.get("project") if isinstance(hello.get("project"), dict) else {}
             p = self.projects.get(q.get("id"))
             if not (p and hmac.compare_digest(str(q.get("mac", "")), self.mac(p.password, nonce))):
-                self.auth_failed((writer.get_extra_info("peername") or ("?",))[0])
+                self.auth_failed((peer_addr(writer) or ("?",))[0])
                 await self.send_raw(writer, {"type": "error", "error": "wrong project code"})
             elif hello["action"] == "backup":
                 await self.send_backup(writer, p)     # (anyone with the code gets these files anyway)
@@ -1106,7 +1119,7 @@ class Server:
             q = hello.get("project") if isinstance(hello.get("project"), dict) else {}
             p = self.projects.get(q.get("id"))
             if not (p and hmac.compare_digest(str(q.get("mac", "")), self.mac(p.password, nonce))):
-                self.auth_failed((writer.get_extra_info("peername") or ("?",))[0])
+                self.auth_failed((peer_addr(writer) or ("?",))[0])
                 await self.send_raw(writer, {"type": "error", "error": "wrong project code"})
             elif hello["action"] == "restore_points":
                 pts = await asyncio.get_running_loop().run_in_executor(None, p.restore_points)
@@ -1150,7 +1163,7 @@ class Server:
                     await self.send_raw(writer, {"type": "update_file", "name": f["name"],
                                                  "data": base64.b64encode(data).decode("ascii")})
                 await self.send_raw(writer, {"type": "update_done"})
-                log(f"sent ReaSync {self.client_version} to a launcher at {writer.get_extra_info('peername')}")
+                log(f"sent ReaSync {self.client_version} to a launcher at {peer_addr(writer)}")
         writer.close()
 
     async def run_session(self, p: Project, reader, writer, name, cid, hello):
@@ -1160,7 +1173,7 @@ class Server:
         peer.presence = {}
         # connection stats for the dashboard
         import collections
-        addr = writer.get_extra_info("peername") or ("?", 0)
+        addr = peer_addr(writer) or ("?", 0)
         peer.addr = f"{addr[0]}:{addr[1]}"
         try:
             import ipaddress

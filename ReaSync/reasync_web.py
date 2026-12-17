@@ -49,6 +49,17 @@ def folder_size(path):
     return total, files
 
 
+
+def peer_addr(writer):
+    """(ip, port), an IPv4 address that came in over IPv6 (::ffff:1.2.3.4) as plain IPv4."""
+    addr = writer.get_extra_info("peername")
+    if not addr:
+        return None
+    ip = str(addr[0])
+    if ip.lower().startswith("::ffff:") and "." in ip:
+        ip = ip[7:]
+    return (ip,) + tuple(addr[1:2])
+
 class WebUI:
     def __init__(self, server, port, bind="0.0.0.0"):
         self.srv = server
@@ -309,7 +320,7 @@ class WebUI:
         await self.send(writer, code, "application/json", json.dumps(obj).encode())
 
     async def route(self, writer, method, path, headers, body):
-        ip = (writer.get_extra_info("peername") or ("?",))[0]
+        ip = (peer_addr(writer) or ("?",))[0]
         if method == "GET" and path == "/":
             page = (DASHBOARD if self.authed(headers) else LOGIN.replace("{{ERR}}", "")).replace("LOGO32", LOGO32).replace("LOGO64", LOGO64)
             return await self.send(writer, 200, "text/html; charset=utf-8", page.encode())
@@ -470,7 +481,7 @@ class WebUI:
             return await self.json_reply(writer, {"error": "an update is already being installed"}, 409)
         self.updating = True
         part = self.srv.data / "update.zip.part"
-        ip = (writer.get_extra_info("peername") or ("?",))[0]
+        ip = (peer_addr(writer) or ("?",))[0]
         try:
             got = 0
             with open(part, "wb") as f:

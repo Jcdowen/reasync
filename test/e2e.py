@@ -154,7 +154,8 @@ try:
     procs.append(bridge("Bob", "join", code, script=f"{BOBDIR}/reasync_bridge.py")); procs.append(bridge("Carol", "join", code))
     ticks(4)
     same("1. people joining receive the server's copy of the project")
-    check("SV2. their window names the project and the server", all('project "Song"' in r.screen() for r in everyone),
+    # (since 1.4.0 the REAPER window is just the status strip: "● LIVE - Song - 2 others here"; the server is in the launcher)
+    check("SV2. their window names the project they're live in", all("LIVE  -  Song  -" in r.screen() for r in everyone),
           [r.screen()[:200] for r in everyone])
     check("TS1. group listen mode is OFF by default", all("Group listen mode: OFF" in r.screen() for r in everyone))
     check("LOG1. ReaSync writes a daily log (startup + connection)",
