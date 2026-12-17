@@ -20,7 +20,11 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _go(self, method):
         n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n)) if n else None
+        raw = self.rfile.read(n) if n else b""
+        if "multipart/form-data" in (self.headers.get("Content-Type") or ""):   # (the arrangement picture)
+            body = {"_files": raw.count(b'name="files['), "_png": b"\x89PNG" in raw}
+        else:
+            body = json.loads(raw) if raw else None
         path = self.path.replace("/api", "", 1)
         CALLS.append((method, path, body, time.time()))
         if self.headers.get("Authorization") != GOOD_TOKEN:

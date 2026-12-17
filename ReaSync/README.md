@@ -49,7 +49,7 @@ cd ReaSync/server
 docker compose up -d --build
 ```
 
-The image has Python, openssl (for the encryption certificate) and ffmpeg (for proxies). The server runs as a normal user, not root, and everything it keeps (projects, audio, codes, the certificate, updates you drop on the dashboard) is in the `reasync-data` volume, so rebuilding or recreating the container keeps it all.
+The image has Python, openssl (for the encryption certificate) and ffmpeg (for proxies). The server runs as a normal user, not root, and everything it keeps (projects, audio, codes, the certificate, updates installed from the dashboard) is in the `reasync-data` volume, so rebuilding or recreating the container keeps it all.
 
 | | |
 |---|---|
@@ -62,7 +62,7 @@ The image has Python, openssl (for the encryption certificate) and ffmpeg (for p
 Settings are in `server/docker-compose.yml`: `PORT` (9340), `WEB_PORT` (8080, 0 = off), `ADVERTISE` (a DDNS name, if you have one) and `EXTRA` for any other option (e.g. `--no-upnp`). Run `docker compose up -d` after you change them.
 
 - **Networking:** it uses host networking, so UPnP can still open the port on your router and `ufw` still guards the dashboard. Ports that Docker publishes skip `ufw`, so a plain `ports: 8080:8080` would put the dashboard on the internet. If you can't use host networking, the compose file shows how to publish the dashboard on your LAN address only. Then forward 9340 on your router yourself.
-- **Updates:** drag the new zip onto the dashboard as usual. The server keeps the update in its data and restarts into it. Rebuilding the image from a newer ReaSync folder works too: the newer of the two runs.
+- **Updates:** click **Upgrade** on the dashboard as usual. The server keeps the update in its data and restarts into it. Rebuilding the image from a newer ReaSync folder works too: the newer of the two runs.
 - **Moving from the installer:** stop the old service (`sudo systemctl disable --now reasync`), run `sudo chown -R 10001:10001 /var/lib/reasync`, and in the compose file change the volume to `/var/lib/reasync:/data`. Your projects and codes stay the same, so nobody has to change anything. The `ufw` rules the installer made still apply.
 
 ### The dashboard (http://your-server:8080)
@@ -235,6 +235,8 @@ Files that go missing are requested again automatically. A track waiting for a f
 ### The project channel
 The ReaSync server can run a Discord bot. Each project gets its own thread in a channel you pick. A **Forum** channel works best, where each project is a post; in a normal text channel they're threads. There's exactly one per project: the bot finds its posts again after a restart, including ones Discord archived after a quiet day, by the project number on their Request to join button, and deletes any second post it made for the same project. Posts people make are never touched. The thread's first message shows the title, a **LIVE** badge when someone's in it, who's there (recording, playing or just in it), tracks and items, the last change, and a **Request to join** button. Codes never appear in the channel.
 
+Each post also has a **picture of the arrangement**, like REAPER's arrange view: the tracks with their names and colours, every item with its waveform (drawn from the server's copy of the audio), MIDI items, markers and regions, and a time ruler. The server draws it itself and redraws it when the tracks or items change. It waits until nobody has changed anything for 20 seconds, and redraws each project at most every 2 minutes, so a busy session doesn't flood Discord. Up to 40 tracks are shown. The waveforms are kept in a `peaks` folder in each project on the server; they're left out of backups and downloads, because they're made again whenever they're needed.
+
 - **Request to join:** inside the project's thread, the bot pings the project's people (everyone who has linked their Discord) with **Approve** and **Deny**. People with *Manage Server* can answer too, which matters when nobody in the project has linked. If it's approved, the requester is pinged with a **Get my invite** button. Only they can see what it shows: the project code and server code, ready to paste into the launcher's **Join with a code**.
 - **`/link`** gives you a code. Type it into the launcher's **Link Discord...** and the bot knows which Discord account goes with which ReaSync name. That's who gets pinged, and who may approve.
 - **`/projects`** lists the projects (only you see the answer). **`/unlink`** undoes `/link`.
@@ -266,8 +268,8 @@ While you're in a project, your Discord shows *Playing ReaSync Â· In Hound Dog Â
 
 ## 5. Updates
 
-Every ReaSync version is published as a release on GitHub (https://github.com/Jcdowen/reasync/releases). To update, **drag that release's `ReaSync-x.y.z.zip` onto the web dashboard** (the *Update ReaSync* box), or click the box and choose the file. The server:
-- checks it: only a higher version, the versions inside must match, the Python files must be valid, and only ReaSync's own file names are taken (nothing else in the zip is written anywhere);
+Every ReaSync version is published as a release on GitHub (https://github.com/Jcdowen/reasync/releases). The web dashboard's *Update ReaSync* section shows the version the server runs and checks GitHub for a newer one. When there is one, click **Upgrade to x.y.z**. The server:
+- downloads that release's `ReaSync-x.y.z.zip` from GitHub over HTTPS, and checks it: only a higher version, the versions inside must match, the Python files must be valid, and only ReaSync's own file names are taken (nothing else in the zip is written anywhere);
 - installs it, restarts itself on the new version (if the zip has the server files), and offers it at once to everyone connected.
 
 If a new server version won't start, the next restart sets it aside (`/var/lib/reasync/server.failed-x.y.z`) and goes back to the one before. Running the installer again still works too. A newer installed version always wins over an uploaded one.
@@ -276,7 +278,7 @@ People get updates in two places:
 - **The launcher window:** *Update available: ReaSync 1.x* with an **Update now** button. It checks when it opens, every 10 minutes, and when you click **Check for updates**. This works even if ReaSync in REAPER can't start. If ReaSync is running in REAPER, it restarts on the new version and your project stays open.
 - **The ReaSync window in REAPER:** **Update & restart**.
 
-**The files always come from GitHub, never from the server.** The server only tells everyone which version it's on (signed, so nobody in between can change it). Each PC then downloads that version's official release from GitHub over HTTPS, takes only ReaSync's own files out of it, and checks that it really is that version. So publish the GitHub release *before* you drop the zip on the dashboard. Updates only ever go to a higher version number. Old files are kept in `.reasync_backup`. In Program Files, Windows asks for permission.
+**The files always come from GitHub, never from the server.** The server only tells everyone which version it's on (signed, so nobody in between can change it). Each PC then downloads that version's official release from GitHub over HTTPS, takes only ReaSync's own files out of it, and checks that it really is that version. So the release must be on GitHub before anyone can update. Updates only ever go to a higher version number. Old files are kept in `.reasync_backup`. In Program Files, Windows asks for permission.
 
 ---
 

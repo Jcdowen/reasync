@@ -35,16 +35,19 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
     Windows (`platform_files`); a running exe is renamed to `.old` before being replaced (`replace_file`).
   - `reasync_server.py`: asyncio server. It holds the authoritative project state (per-track `trev`,
     `shared_mix`, history, snapshots, media, chat) and handles the admin channel (new project with an owner token whose proof lets its maker delete it, presence,
-    update_info/update_get, discord_link). It installs updates dropped on the dashboard (`/api/update`),
+    update_info/update_get, discord_link). It installs updates from the dashboard's Upgrade button (`/api/upgrade`: `latest_release`, then
+    `upgrade_from_github` downloads the full release zip; `/api/update` still takes a posted zip),
     restarts into newer uploaded server code (`run_newest`, with a boot guard that falls back), and keeps
     per-connection stats.
   - `reasync_web.py`: the dashboard (port 8080, LAN only, password). Stats, connections, projects
     (rename, delete any project, hide from Discord; 'backup first' is a POST ticket then a download that
-    deletes only once it's all sent), project upload, the Update ReaSync drop zone, and the Discord
+    deletes only once it's all sent), project upload, the Update ReaSync section (Upgrade button), and the Discord
     setup.
   - `reasync_discord.py`: a stdlib-only Discord bot (hand-written gateway websocket plus REST) running
     inside the server. It keeps a forum post per project, handles Request to join → Approve/Deny →
-    Get my invite, `/link`, `/projects`, `/unlink`, and sets the app icon. Also holds `RichPresence`
+    Get my invite, `/link`, `/projects`, `/unlink`, and sets the app icon. Each post has a PNG of the
+    arrangement (`render_preview`: drawn by hand, a 5x7 font packed by `tools/make_font.py`, waveforms
+    cached in `projects/<n>/peaks/`), attached by a multipart PATCH when `preview_key` changes. Also holds `RichPresence`
     (local IPC pipe) used by the bridge.
   - `server/install_server.sh`: installs to /opt/reasync with data in /var/lib/reasync, plus a systemd
     unit (sandboxed: it can only write /var/lib/reasync), the `reasync` CLI and ufw rules.
@@ -56,7 +59,7 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
 - `launcher/`: the Rust source of `ReaSync.exe` (`cargo build --release`; `cargo test` for its unit tests).
 - `test/`: everything runs here on Linux with no REAPER. `e2e.py` loads ReaSync.lua into real Lua 5.4
   states (via ctypes) against `mock_reaper.lua`, with real bridge and server processes.
-- `tools/`: `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`, `make_logo.py` (draws the logo and
+- `tools/`: `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`, `make_font.py` (the Discord picture's font), `make_logo.py` (draws the logo and
   writes every copy of it: PNG, .ico, dashboard, Discord; run `embed.py` after it).
 
 ## Rules that must not break
@@ -114,7 +117,7 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
      both zips attached: `gh release create vX.Y.Z dist/ReaSync-X.Y.Z.zip dist/ReaSync-X.Y.Z-client.zip`.
      This must come before step 6: clients (1.3.6+) download update files from this release
      (`fetch_release`, `UPDATE_URL`), so a missing release means nobody can update.
-  6. The user drags the full zip onto the dashboard's Update box. The server updates itself and offers
+  6. The user clicks **Upgrade to X.Y.Z** on the dashboard (it downloads the full zip from the release). The server updates itself and offers
      the new version to everyone.
   7. The client zip is for setting up a new PC: unzip it and run `ReaSync Setup.bat`.
 - Logs on Windows: `%APPDATA%\REAPER\ReaSync\logs` (bridge, launcher, ReaSync). Installed copy:

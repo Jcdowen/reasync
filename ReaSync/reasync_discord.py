@@ -19,13 +19,18 @@ import os
 import secrets
 import socket
 import ssl
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
+import zlib
+from array import array
 from pathlib import Path
 
 API = os.environ.get("REASYNC_DISCORD_API", "https://discord.com/api/v10")
@@ -38,6 +43,274 @@ RED, GREY = 0xE0453C, 0x3A3A44
 
 
 # ============================================================================ websocket client
+# FONT5x7 (made by tools/make_font.py)
+FONT5x7 = (
+    "00000004444404aaa0000aavavaa4fke5u4op248j3cik8lid448000024888428422248"
+    "04lel40044v4400000c48000v00000000cc01248g0ehjlphe4c4444eeh1248vv2421he"
+    "26aiv22vgu11he68guhhev124888ehhehheehhf12c0cc0cc00cc0c48248g84200v0v00"
+    "8421248eh12404eh1dlleehhvhhhuhhuhhuehggghesihhhisvgguggvvggugggehgnhhf"
+    "hhhvhhhe44444e72222ichikokihggggggvhrllhhhhhpljhhehhhhheuhhugggehhhlid"
+    "uhhukihfgge11uv444444hhhhhhehhhhha4hhhlllahha4ahhhha4444v1248gve88888e"
+    "0g84210e22222e4ah0000000000v842000000e1fhfggmphhu00egghe11djhhf00ehvge"
+    "698s8880fhhf1eggmphhh40c444e20622icggikokic44444e00qllhh00mphhh00ehhhe"
+    "00uhugg00djf1100mpggg00ege1u88s889600hhhjd00hhha400hhlla00ha4ah00hhf1e"
+    "00v248v244844244444448442448008l200"
+)
+# /FONT5x7
+
+
+# ---------------------------------------------------------------- the arrangement preview
+# A picture of a project's tracks and items, like REAPER's arrange view, for its Discord post.
+# Drawn here (no image library): rectangles, waveforms from the server's own audio, and the 5x7 font.
+PEAK_RATE = 100            # waveform points per second (each a min and a max)
+PREVIEW_W = 1280
+PREVIEW_EVERY = 120        # seconds between two pictures of one project
+PREVIEW_QUIET = 20         # ...and only once nobody has changed it for this long
+PREVIEW_MAX_TRACKS = 40
+
+
+class Canvas:
+    def __init__(self, w, h, bg):
+        self.w, self.h = w, h
+        self.px = bytearray(bytes(bg) * (w * h))
+
+    def rect(self, x0, y0, x1, y1, c):
+        x0, x1 = max(0, int(x0)), min(self.w, int(x1))
+        y0, y1 = max(0, int(y0)), min(self.h, int(y1))
+        if x1 <= x0 or y1 <= y0:
+            return
+        row = bytes(c) * (x1 - x0)
+        for y in range(y0, y1):
+            i = (y * self.w + x0) * 3
+            self.px[i:i + len(row)] = row
+
+    def text(self, x, y, s, c, scale=1, right=None):
+        """Draws s from (x, y); stops before 'right'. Returns where it ended."""
+        for ch in s:
+            code = ord(ch) if 32 <= ord(ch) < 127 else 63
+            if right is not None and x + 5 * scale > right:
+                break
+            g = FONT5x7[(code - 32) * 7:(code - 32) * 7 + 7]
+            for r in range(7):
+                v = int(g[r], 32)
+                for col in range(5):
+                    if v & (16 >> col):
+                        self.rect(x + col * scale, y + r * scale, x + (col + 1) * scale, y + (r + 1) * scale, c)
+            x += 6 * scale
+        return x
+
+    def png(self):
+        stride = self.w * 3
+        raw = b"".join(b"\0" + bytes(self.px[y * stride:(y + 1) * stride]) for y in range(self.h))
+
+        def chunk(t, d):
+            return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def _decode_mono(src: Path, ffmpeg):
+    """The file as 16-bit mono at about 4000 samples a second (enough for a waveform), or None."""
+    if ffmpeg:
+        try:
+            r = subprocess.run([ffmpeg, "-v", "error", "-nostdin", "-i", str(src), "-ac", "1", "-ar", "4000",
+                                "-f", "s16le", "-"], capture_output=True, timeout=180,
+                               **({"preexec_fn": lambda: os.nice(15)} if hasattr(os, "nice") else {}))
+            if r.returncode == 0 and r.stdout:
+                a = array("h")
+                a.frombytes(r.stdout[:len(r.stdout) // 2 * 2])
+                if sys.byteorder == "big":
+                    a.byteswap()
+                return a
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:   # (no ffmpeg: plain 16-bit WAVs only)
+        with wave.open(str(src), "rb") as w:
+            if w.getsampwidth() != 2:
+                return None
+            ch, rate = w.getnchannels(), w.getframerate()
+            a = array("h")
+            a.frombytes(w.readframes(w.getnframes()))
+            if sys.byteorder == "big":
+                a.byteswap()
+            return a[0::ch * max(1, round(rate / 4000))]
+    except (OSError, EOFError, wave.Error):
+        return None
+
+
+def file_peaks(src: Path, cache: Path, ffmpeg=None):
+    """(mins, maxs) per 1/PEAK_RATE s, -128..127; kept in the project's peaks/ folder."""
+    try:
+        st = src.stat()
+    except OSError:
+        return None
+    key = f"{st.st_size}-{int(st.st_mtime)}".encode()
+    cf = cache / (src.name + ".peaks")
+    body = None
+    try:
+        head, _, rest = cf.read_bytes().partition(b"\n")
+        if head == key:
+            body = rest
+    except OSError:
+        pass
+    if body is None:
+        a = _decode_mono(src, ffmpeg)
+        if a is None:
+            return None
+        step, out = 4000 // PEAK_RATE, bytearray()
+        for i in range(0, len(a), step):
+            blk = a[i:i + step]
+            out.append((min(blk) >> 8) & 0xFF)
+            out.append((max(blk) >> 8) & 0xFF)
+        body = bytes(out)
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            cf.write_bytes(key + b"\n" + body)
+        except OSError:
+            pass
+    sig = [v - 256 if v > 127 else v for v in body]
+    return sig[0::2], sig[1::2]
+
+
+def reaper_color(v):
+    """REAPER's I_CUSTOMCOLOR (0x01BBGGRR on Windows; 0 = none) as (r, g, b), or None."""
+    try:
+        v = int(v or 0)
+    except (TypeError, ValueError):
+        return None
+    if not v & 0x1000000:
+        return None
+    return (v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF)
+
+
+def _shade(c, k):
+    return tuple(max(0, min(255, int(x * k))) for x in c)
+
+
+def preview_key(p):
+    """Changes when the picture would: tracks, items, markers (not who's online, not the mix)."""
+    st = p.state
+    tr = sorted(json.dumps([t.get("idx"), t.get("name"), t.get("color"), t.get("depth")], default=str)
+                for t in (st.get("tracks") or {}).values() if isinstance(t, dict))
+    it = sorted(json.dumps([i.get(k) for k in ("track", "pos", "len", "color", "mute", "kind", "path", "soffs", "rate")],
+                           default=str) for i in (st.get("items") or {}).values() if isinstance(i, dict))
+    mk = sorted(json.dumps([m.get("pos"), m.get("rgn"), m.get("rend")], default=str)
+                for m in (st.get("markers") or {}).values() if isinstance(m, dict))
+    return hashlib.sha1(json.dumps([tr, it, mk]).encode()).hexdigest()
+
+
+def render_preview(p, ffmpeg=None):
+    """The project's arrangement as a PNG, or None when it has no tracks."""
+    st = p.state
+    tracks = sorted((t for t in (st.get("tracks") or {}).values() if isinstance(t, dict)),
+                    key=lambda t: (t.get("idx") if isinstance(t.get("idx"), (int, float)) else 1e9))
+    if not tracks:
+        return None
+    items = [i for i in (st.get("items") or {}).values() if isinstance(i, dict)]
+
+    def num(v, d=0.0):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return d
+    end = max([num(i.get("pos")) + num(i.get("len")) for i in items] + [10.0]) * 1.03
+    shown = tracks[:PREVIEW_MAX_TRACKS]
+    W, HEAD, RULER = PREVIEW_W, 200, 24
+    th = max(18, min(34, 720 // len(shown)))
+    more = len(tracks) - len(shown)
+    H = RULER + th * len(shown) + (22 if more else 0)
+    BG, LANE, LANE2, LINE = (30, 30, 32), (42, 42, 44), (38, 38, 40), (24, 24, 26)
+    cv = Canvas(W, H, BG)
+    x_of = lambda t: HEAD + (W - HEAD - 6) * (t / end)
+
+    # the ruler: m:ss every so often
+    cv.rect(0, 0, W, RULER, (24, 24, 26))
+    step = next((s for s in (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600) if end / s <= 12), 3600)
+    t = 0.0
+    while t <= end:
+        x = int(x_of(t))
+        cv.rect(x, RULER - 7, x + 1, RULER, (110, 110, 115))
+        label, sc = f"{int(t) // 60}:{int(t) % 60:02d}", (2 if step >= 5 else 1)
+        if x + 4 + len(label) * 6 * sc <= W:     # (a label that doesn't fit whole isn't drawn)
+            cv.text(x + 4, 5, label, (150, 150, 155), sc)
+        t += step
+    cv.text(8, 5, "ReaSync", (110, 110, 115), 2)
+
+    row = {}
+    level = 0
+    for n, tr in enumerate(shown):
+        y = RULER + n * th
+        row[str(tr.get("guid"))] = (y, tr)
+        cv.rect(HEAD, y, W, y + th, LANE if n % 2 == 0 else LANE2)
+        cv.rect(0, y, HEAD, y + th, (54, 54, 57))
+        tc = reaper_color(tr.get("color"))
+        if tc:
+            cv.rect(0, y, 5, y + th, tc)
+        scale = 2 if th >= 26 else 1
+        name = str(tr.get("name") or "") or f"Track {n + 1}"
+        cv.text(12 + min(level, 6) * 10, y + (th - 7 * scale) // 2, name, (225, 225, 228), scale, right=HEAD - 6)
+        cv.rect(0, y + th - 1, W, y + th, LINE)
+        try:
+            level = max(0, level + int(num(tr.get("depth"))))
+        except (TypeError, ValueError):
+            pass
+    cv.rect(HEAD - 1, RULER, HEAD, RULER + th * len(shown), LINE)
+    if more:
+        cv.text(12, H - 18, f"+ {more} more track{'s' if more > 1 else ''}", (160, 160, 165), 2)
+
+    peaks = {}
+    for it in sorted(items, key=lambda i: num(i.get("pos"))):
+        r = row.get(str(it.get("track")))
+        if not r:
+            continue
+        y, tr = r
+        pos, ln = num(it.get("pos")), num(it.get("len"))
+        x0, x1 = int(x_of(pos)), max(int(x_of(pos + ln)), int(x_of(pos)) + 2)
+        y0, y1 = y + 2, y + th - 3
+        c = reaper_color(it.get("color")) or reaper_color(tr.get("color")) or (72, 160, 168)
+        if num(it.get("mute")):
+            c = (88, 88, 92)
+        cv.rect(x0, y0, x1, y1, c)
+        cv.rect(x0, y0, x1, y0 + 1, _shade(c, 1.25))
+        cv.rect(x0, y0, x0 + 1, y1, _shade(c, 0.6))
+        cv.rect(x1 - 1, y0, x1, y1, _shade(c, 0.6))
+        wavc = _shade(c, 0.42)
+        mid, half = (y0 + y1) / 2, (y1 - y0) / 2 - 1
+        if it.get("kind") == "audio" and it.get("path"):
+            name = Path(str(it["path"]).replace("\\", "/")).name
+            if name not in peaks:
+                peaks[name] = file_peaks(p.media / name, p.folder / "peaks", ffmpeg)
+            pk = peaks[name]
+            if pk:
+                mins, maxs = pk
+                soffs, rate = num(it.get("soffs")), num(it.get("rate"), 1.0) or 1.0
+                w = max(1, x1 - x0)
+                for cx in range(x0 + 1, x1 - 1):
+                    a = int((soffs + (cx - x0) / w * ln * rate) * PEAK_RATE)
+                    b = max(a + 1, int((soffs + (cx + 1 - x0) / w * ln * rate) * PEAK_RATE))
+                    if a >= len(maxs) or b <= 0:
+                        continue
+                    a = max(a, 0)
+                    hi, lo = max(maxs[a:b]), min(mins[a:b])
+                    cv.rect(cx, mid - hi / 128 * half, cx + 1, mid - lo / 128 * half + 1, wavc)
+        elif it.get("kind") == "midi":
+            for k in (0.3, 0.5, 0.7):
+                yy = int(y0 + (y1 - y0) * k)
+                for xx in range(x0 + 3, x1 - 3, 6):
+                    cv.rect(xx, yy, min(xx + 3, x1 - 3), yy + 2, wavc)
+
+    for m in (st.get("markers") or {}).values():   # markers: dotted lines; regions: a band in the ruler
+        if not isinstance(m, dict):
+            continue
+        x = int(x_of(num(m.get("pos"))))
+        if m.get("rgn"):
+            cv.rect(x, RULER - 4, int(x_of(num(m.get("rend"), num(m.get("pos"))))), RULER - 1, (150, 110, 60))
+        else:
+            for yy in range(RULER, H, 4):
+                cv.rect(x, yy, x + 1, yy + 2, (200, 70, 70))
+    return cv.png()
+
+
 class WSClosed(Exception):
     pass
 
@@ -218,10 +491,20 @@ class DiscordBot:
             self.state = "off"
 
     # ----- REST -----
-    def _http(self, method, path, body=None):
+    def _http(self, method, path, body=None, files=None):
+        """files: [(name, bytes)] to attach (a multipart request with body as payload_json)."""
+        ctype = "application/json"
         data = json.dumps(body).encode() if body is not None else None
+        if files:
+            b = "ReaSync" + secrets.token_hex(12)
+            parts = [f'--{b}\r\nContent-Disposition: form-data; name="payload_json"\r\n'
+                     f'Content-Type: application/json\r\n\r\n'.encode() + (data or b"{}") + b"\r\n"]
+            for i, (name, blob) in enumerate(files):
+                parts.append(f'--{b}\r\nContent-Disposition: form-data; name="files[{i}]"; filename="{name}"\r\n'
+                             f'Content-Type: image/png\r\n\r\n'.encode() + blob + b"\r\n")
+            data, ctype = b"".join(parts) + f"--{b}--\r\n".encode(), f"multipart/form-data; boundary={b}"
         req = urllib.request.Request(API + path, data=data, method=method, headers={
-            "Authorization": "Bot " + self.cfg.get("token", ""), "Content-Type": "application/json",
+            "Authorization": "Bot " + self.cfg.get("token", ""), "Content-Type": ctype,
             "User-Agent": "DiscordBot (https://github.com/reasync, 1) ReaSync"})
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
@@ -234,11 +517,11 @@ class DiscordBot:
             except ValueError:
                 return e.code, {"message": raw.decode(errors="replace")[:200]}
 
-    async def rest(self, method, path, body=None):
+    async def rest(self, method, path, body=None, files=None):
         loop = asyncio.get_running_loop()
         async with self.rest_lock:   # one at a time: kind to Discord's rate limits
             for _ in range(5):
-                code, res = await loop.run_in_executor(None, self._http, method, path, body)
+                code, res = await loop.run_in_executor(None, self._http, method, path, body, files)
                 if code == 429:
                     await asyncio.sleep(float((res or {}).get("retry_after", 1)) + 0.1)
                     continue
@@ -509,6 +792,41 @@ class DiscordBot:
                     ok = True
             if ok:
                 self.posted[pid] = (h, now)
+        await self.update_preview(want, threads)
+
+    async def update_preview(self, want, threads):
+        """Each post shows a picture of its project's arrangement (an attached PNG, so the post's
+        other updates leave it alone). Drawn again when the tracks or items change, once it's been
+        quiet for PREVIEW_QUIET s, and at most every PREVIEW_EVERY s per project; one per pass."""
+        now = time.time()
+        done = self.cfg.setdefault("previews", {})
+        at = self.__dict__.setdefault("preview_at", {})
+        for pid, p in want.items():
+            t = threads.get(pid)
+            if not t or not t.get("message") or not (p.state.get("tracks") or {}):
+                continue
+            key = preview_key(p)
+            if done.get(pid) == [t["message"], key]:
+                continue
+            if now - at.get(pid, 0) < PREVIEW_EVERY or (p.last_change and now - p.last_change < PREVIEW_QUIET):
+                continue
+            at[pid] = now
+            png = await asyncio.get_running_loop().run_in_executor(None, render_preview, p, shutil.which("ffmpeg"))
+            if not png:
+                continue
+            body = {"attachments": [{"id": 0, "filename": "arrangement.png",
+                                     "description": f"The tracks and items of {p.name[:900]}"}]}
+            where = f"/channels/{t['thread']}/messages/{t['message']}"
+            code, res = await self.rest("PATCH", where, body, files=[("arrangement.png", png)])
+            if code == 400 and (res or {}).get("code") == 50083:     # (archived after a quiet week)
+                await self.rest("PATCH", f"/channels/{t['thread']}", {"archived": False})
+                code, res = await self.rest("PATCH", where, body, files=[("arrangement.png", png)])
+            if code in (200, 201):
+                done[pid] = [t["message"], key]
+                self.save()
+            else:
+                self.log(f"Discord: couldn't attach the picture of '{p.name}' ({code}: {(res or {}).get('message', '')})")
+            return
 
     async def reconcile(self, want):
         """Make our list match what's really in the channel, archived posts included (Discord archives a

@@ -46,7 +46,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.4"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.4.5"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 

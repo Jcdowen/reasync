@@ -271,7 +271,7 @@ class WebUI:
         files = []
         for f in sorted(root.rglob("*")):
             rel = f.relative_to(root)
-            if f.is_file() and rel.parts[0] != "proxies" and not f.name.endswith((".part", ".tmp")):
+            if f.is_file() and rel.parts[0] not in ("proxies", "peaks") and not f.name.endswith((".part", ".tmp")):
                 files.append((f, rel.as_posix()))
         safe = "".join(c if c.isalnum() or c in " -_." else "_" for c in p.name).strip() or f"project-{p.id}"
         head = ["HTTP/1.1 200 OK", "Content-Type: application/zip",
@@ -352,6 +352,8 @@ class WebUI:
         if method == "GET" and path == "/api/stats":
             await self.refresh_sizes()
             return await self.json_reply(writer, self.stats())
+        if method == "GET" and path == "/api/latest":
+            return await self.json_reply(writer, await self.latest())
         if method == "POST":
             # a custom header can't be sent by another site without CORS: blocks cross-site requests
             if headers.get("x-reasync") != "1":
@@ -360,6 +362,8 @@ class WebUI:
                 req = json.loads(body or b"{}")
             except ValueError:
                 return await self.json_reply(writer, {"error": "bad request"}, 400)
+            if path == "/api/upgrade" and isinstance(req, dict):
+                return await self.upgrade(writer, req)
             if path == "/api/new":
                 title = str(req.get("title") or "").strip()[:80]
                 if not title:
@@ -502,6 +506,41 @@ class WebUI:
         finally:
             self.updating = False
             part.unlink(missing_ok=True)
+        await self.update_done(writer, res)
+
+    async def latest(self, force=False):
+        """{current, latest} with the newest release on GitHub (asked at most every 10 minutes)."""
+        import reasync_server as rs
+        now = time.time()
+        got = getattr(self, "_latest", None)
+        if force or not got or now - got[0] > 600:
+            try:
+                v = await asyncio.get_running_loop().run_in_executor(None, self.srv.latest_release)
+                got = (now, {"latest": v})
+            except ConnectionError as e:
+                got = (now - 540, {"latest": None, "error": str(e)})   # (try again in a minute)
+            self._latest = got
+        return {"current": rs.VERSION, **got[1]}
+
+    async def upgrade(self, writer, req):
+        """The Upgrade button: the newest release, straight from GitHub."""
+        if getattr(self, "updating", False):
+            return await self.json_reply(writer, {"error": "an update is already being installed"}, 409)
+        self.updating = True
+        try:
+            version = str(req.get("version") or "") or (await self.latest(force=True)).get("latest")
+            if not version:
+                return await self.json_reply(writer, {"error": "couldn't find the newest version on GitHub"}, 502)
+            res = await asyncio.get_running_loop().run_in_executor(
+                None, self.srv.upgrade_from_github, version, "the dashboard's Upgrade button")
+        except ValueError as e:
+            self.srv.log_web(f"upgrade refused: {e}")
+            return await self.json_reply(writer, {"error": str(e)}, 400)
+        finally:
+            self.updating = False
+        await self.update_done(writer, res)
+
+    async def update_done(self, writer, res):
         res["offered"] = await self.srv.offer_update_to_all()
         await self.json_reply(writer, res)
         if res["server"]:
@@ -587,10 +626,9 @@ a.link{text-decoration:none}
 The first person to open the project unpacks it; everyone else gets it from the server.</div>
 <div class="bar" id="upbar" style="display:none;max-width:520px"><i id="upfill" style="width:0"></i></div>
 <h2>Update ReaSync</h2>
-<div id="drop" class="drop" onclick="$('updzip').click()">Drop a <b>ReaSync-x.y.z.zip</b> here (or click to choose it).
-<div class="mute small" id="updinfo">The server checks it, updates itself, and offers the new version to everyone (each person clicks Update).</div>
-<input type="file" id="updzip" accept=".zip" style="display:none" onchange="if(this.files[0])sendUpdate(this.files[0]);this.value=''"></div>
-<div class="bar" id="ubar" style="display:none;max-width:520px"><i id="ufill" style="width:0"></i></div>
+<div class="row"><span id="updinfo">Checking GitHub for a newer version...</span>
+<button class="go" id="upgrade" style="display:none" onclick="upgrade()"></button></div>
+<div class="mute small" style="margin:-4px 0 8px">It comes from the official GitHub release. The server updates itself, and everyone is offered the new version (each person clicks Update).</div>
 <h2>Discord <span class="small" id="dstate"></span></h2>
 <div class="dcard">
 <div class="small mute" id="dhelp">Each project gets its own thread (a post, in a forum channel) with a <b>Request to join</b> button.
@@ -738,26 +776,25 @@ function drawConns(){const cs=S.connections||[];$('ccount').textContent='('+cs.l
    (c.queue_edits||c.queue_files)?el('div',{class:'ok'},'waiting: '+c.queue_edits+' edits, '+c.queue_files+' files'):null),
   el('td',null,xf(c.receiving,'\u2193'),xf(c.sending,'\u2191'),(!c.receiving&&!c.sending)?el('span',{class:'mute small'},'–'):null));})
   :[el('tr',null,el('td',{colspan:7,class:'mute'},'Nobody connected right now'))]));}
-async function load(){try{S=await api('/api/stats');draw();drawConns();drawDiscord();
- $('updinfo').textContent='Now: ReaSync '+S.version+(S.server_version&&S.server_version!==S.version?' (server '+S.server_version+')':'')+
-  '. The server checks the zip, updates itself, and offers the new version to everyone (each person clicks Update).';}catch(e){}}
-function sendUpdate(file){
- if(!/\.zip$/i.test(file.name)){flash('Drop the ReaSync-x.y.z.zip release');return;}
- if(!confirm('Install '+file.name+' on the server and offer it to everyone?'))return;
- const x=new XMLHttpRequest();x.open('POST','/api/update');x.setRequestHeader('X-ReaSync','1');x.setRequestHeader('Content-Type','application/zip');
- $('ubar').style.display='block';
- x.upload.onprogress=e=>{if(e.lengthComputable)$('ufill').style.width=(100*e.loaded/e.total)+'%';};
- x.onload=()=>{$('ubar').style.display='none';let j={};try{j=JSON.parse(x.responseText)}catch(e){}
-  if(x.status!==200){alert('Not installed: '+(j.error||('error '+x.status)));return;}
-  const msg='ReaSync '+j.version+' installed ('+j.files+' files). '+(j.offered?j.offered+' connected '+(j.offered==1?'person was':'people were')+' offered it now; ':'')+
-   'everyone else gets it next time they connect or open the launcher.';
-  if(j.server){flash('Restarting the server...');setTimeout(()=>{alert(msg+' The server restarted on the new version.');location.reload();},6000);}
-  else{alert(msg);load();}};
- x.onerror=()=>{$('ubar').style.display='none';alert('Upload failed');};x.send(file);}
-const dz=$('drop');
-['dragenter','dragover'].forEach(t=>dz.addEventListener(t,e=>{e.preventDefault();dz.classList.add('over');}));
-['dragleave','drop'].forEach(t=>dz.addEventListener(t,e=>{e.preventDefault();dz.classList.remove('over');}));
-dz.addEventListener('drop',e=>{const f=e.dataTransfer.files[0];if(f)sendUpdate(f);});
+async function load(){try{S=await api('/api/stats');draw();drawConns();drawDiscord();}catch(e){}}
+function vnum(v){return String(v||'0').split('.').map(Number);}
+function newer(a,b){a=vnum(a);b=vnum(b);for(let i=0;i<Math.max(a.length,b.length);i++){if((a[i]||0)!==(b[i]||0))return (a[i]||0)>(b[i]||0);}return false;}
+let LATEST=null;
+async function checkLatest(){try{const j=await api('/api/latest');LATEST=j.latest;const b=$('upgrade');
+ if(!j.latest){$('updinfo').textContent='ReaSync '+j.current+'. Couldn\'t check GitHub'+(j.error?' ('+j.error+')':'')+'.';b.style.display='none';}
+ else if(newer(j.latest,j.current)){$('updinfo').innerHTML='';$('updinfo').append('ReaSync '+j.current+'. ',el('b',null,'ReaSync '+j.latest+' is out.'));
+  b.textContent='Upgrade to '+j.latest;b.style.display='';b.disabled=false;}
+ else{$('updinfo').textContent='ReaSync '+j.current+': up to date.';b.style.display='none';}}catch(e){}}
+async function upgrade(){if(!LATEST||!confirm('Upgrade the server to ReaSync '+LATEST+' from GitHub, and offer it to everyone?'))return;
+ const b=$('upgrade');b.disabled=true;b.textContent='Upgrading...';
+ let j={},st=0;try{const r=await fetch('/api/upgrade',{method:'POST',headers:{'X-ReaSync':'1','Content-Type':'application/json'},body:JSON.stringify({version:LATEST})});
+  st=r.status;j=await r.json();}catch(e){}
+ if(st!==200){alert('Not upgraded: '+(j.error||('error '+st)));checkLatest();return;}
+ const msg='ReaSync '+j.version+' installed. '+(j.offered?j.offered+' connected '+(j.offered==1?'person was':'people were')+' offered it now; ':'')+
+  'everyone else gets it next time they connect or open the launcher.';
+ if(j.server){flash('Restarting the server...');setTimeout(()=>{alert(msg+' The server restarted on the new version.');location.reload();},6000);}
+ else{alert(msg);checkLatest();}}
+checkLatest();
 window.addEventListener('dragover',e=>e.preventDefault());window.addEventListener('drop',e=>e.preventDefault());
 load();setInterval(load,3000);
 </script></body></html>"""

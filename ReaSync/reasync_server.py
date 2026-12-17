@@ -28,6 +28,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -57,6 +58,9 @@ PROXY_SOURCES = {".wav", ".wave", ".bwf", ".w64", ".aif", ".aiff", ".aifc", ".fl
 MAX_IMPORT = 8 * 1024 ** 3            # biggest project .zip the dashboard takes
 TEST_CHUNK_DELAY = float(os.environ.get("REASYNC_TEST_CHUNK_DELAY") or 0)   # (tests: slow transfers down)
 MAX_UPDATE_ZIP = 64 * 1024 ** 2       # biggest ReaSync update .zip the dashboard takes
+# The dashboard's Upgrade button: the newest GitHub release, and its full zip (client + server files).
+LATEST_URL = "https://api.github.com/repos/{repo}/releases/latest"
+RELEASE_ZIP_URL = "https://github.com/{repo}/releases/download/v{version}/ReaSync-{version}.zip"
 MAX_UPDATE_FILE = 32 * 1024 ** 2
 PREAUTH_LIMIT = 1024 * 1024           # biggest message before someone has proved a code (sessions get LINE_LIMIT)
 AUTH_FAIL_MAX, AUTH_FAIL_WINDOW = 20, 600   # wrong codes per address in that many seconds, then it's refused
@@ -591,6 +595,68 @@ class Server:
         return VERSION
 
     # ----- a new ReaSync, uploaded from the dashboard as the release .zip -----
+    def latest_release(self):
+        """The newest ReaSync version on GitHub (its latest release), e.g. "1.4.6". Raises ConnectionError."""
+        import urllib.request, urllib.error
+        url = os.environ.get("REASYNC_LATEST_URL") or LATEST_URL.format(repo=rb.UPDATE_REPO)
+        req = urllib.request.Request(url, headers={"User-Agent": f"ReaSync/{VERSION} server",
+                                                   "Accept": "application/vnd.github+json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                tag = str(json.loads(r.read(1 << 20)).get("tag_name") or "")
+        except urllib.error.HTTPError as e:
+            raise ConnectionError(f"GitHub said {e.code}") from None
+        except (urllib.error.URLError, OSError, ValueError, AttributeError) as e:
+            raise ConnectionError(f"couldn't reach GitHub: {getattr(e, 'reason', e)}") from None
+        v = tag[1:] if tag.startswith("v") else tag
+        if not re.fullmatch(r"\d{1,4}(\.\d{1,4}){1,3}", v):
+            raise ConnectionError("GitHub's latest release has no version number")
+        return v
+
+    def upgrade_from_github(self, version, by="web dashboard"):
+        """Download ReaSync <version>'s full release zip from GitHub and install it like a dropped zip."""
+        import urllib.request, urllib.error
+        if not re.fullmatch(r"\d{1,4}(\.\d{1,4}){1,3}", str(version or "")):
+            raise ValueError("not a version number")
+        if version_tuple(version) <= version_tuple(VERSION):
+            raise ValueError(f"the server already has ReaSync {VERSION}")
+        url = (os.environ.get("REASYNC_RELEASE_ZIP_URL") or RELEASE_ZIP_URL).format(repo=rb.UPDATE_REPO, version=version)
+        official = not os.environ.get("REASYNC_RELEASE_ZIP_URL")   # (tests point it at a local copy)
+        if official and not url.startswith("https://"):
+            raise ValueError("updates only come over HTTPS")
+        part = self.data / "update.zip.part"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"ReaSync/{VERSION} server"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+                    if official and not r.geturl().startswith("https://"):
+                        raise ValueError("GitHub redirected the download away from HTTPS")
+                    got = 0
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        got += len(chunk)
+                        if got > MAX_UPDATE_ZIP:
+                            raise ValueError("the download is too big for a ReaSync release")
+                        f.write(chunk)
+            except urllib.error.HTTPError as e:
+                raise ValueError(f"GitHub has no ReaSync {version} release zip ({e.code})" if e.code == 404
+                                 else f"GitHub said {e.code}") from None
+            except (urllib.error.URLError, OSError) as e:
+                raise ValueError(f"couldn't download from GitHub: {getattr(e, 'reason', e)}") from None
+            try:   # (checked before anything is installed)
+                with zipfile.ZipFile(part) as zf:
+                    names = [n for n in zf.namelist() if n.replace("\\", "/").rsplit("/", 1)[-1] == "reasync_bridge.py"]
+                    inside = text_version(zf.read(names[0]).decode("utf-8", "replace")) if len(names) == 1 else None
+            except (zipfile.BadZipFile, KeyError, OSError):
+                raise ValueError("the download from GitHub isn't a ReaSync release zip") from None
+            if inside != version:
+                raise ValueError(f"the download from GitHub isn't ReaSync {version}")
+            return self.install_update_zip(part, by)
+        finally:
+            part.unlink(missing_ok=True)
+
     def install_update_zip(self, zpath, by="web dashboard"):
         """Check and install a ReaSync release zip: the client files people are offered, and (if it has
         them) the server's own files, which take over after a restart. Raises ValueError if unsuitable."""
@@ -829,7 +895,7 @@ class Server:
         out = []
         for f in sorted(p.folder.rglob("*")):
             rel = f.relative_to(p.folder).as_posix()
-            if f.is_file() and not rel.startswith("proxies/") and not f.name.endswith((".part", ".tmp")):
+            if f.is_file() and not rel.startswith(("proxies/", "peaks/")) and not f.name.endswith((".part", ".tmp")):
                 out.append((rel, f))
         return out
 
