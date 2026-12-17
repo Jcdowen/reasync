@@ -6,7 +6,7 @@ the admin deletes any project on the dashboard (people in it are disconnected; '
 only once the zip has been sent). New projects can be hidden from Discord from the start."""
 import glob, hashlib, hmac, http.client, io, json, os, shutil, socket, subprocess, sys, tempfile, time, zipfile
 ROOT = os.path.join(tempfile.gettempdir(), "xdelete"); shutil.rmtree(ROOT, ignore_errors=True); os.makedirs(ROOT)
-os.environ["APPDATA"] = os.environ["HOME"] = f"{ROOT}/home"; os.makedirs(f"{ROOT}/home", exist_ok=True)
+os.environ["APPDATA"] = os.environ["HOME"] = os.environ["XDG_CONFIG_HOME"] = f"{ROOT}/home"; os.makedirs(f"{ROOT}/home", exist_ok=True)
 sys.path.insert(0, APP)
 import reasync_bridge as rb
 import reasync_launcher as L

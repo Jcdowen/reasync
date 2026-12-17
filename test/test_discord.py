@@ -373,12 +373,15 @@ const {{ chromium }} = require('{PLAYWRIGHT}');
   console.log(JSON.stringify({{st, info, rows, errs}})); await b.close();
 }})();"""
     open(f"{ROOT}/pw.js", "w").write(js)
-    out = subprocess.run(["node", f"{ROOT}/pw.js"], capture_output=True, text=True, timeout=60)
-    try: res = json.loads(out.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError): res = {"errs": [out.stderr[-600:]]}
-    check("D28. the dashboard's Discord section: online, the add-bot link, who's linked, show/hide per project",
-          not res.get("errs") and "online as ReaSyncBot" in res.get("st", "") and "Add the bot" in res.get("info", "")
-          and "Alice = @alice_d" in res.get("info", "") and "show on Discord" in res.get("rows", "") and "hide from Discord" in res.get("rows", ""), res)
+    if not shutil.which("node"):
+        print("(no node with Playwright here: the dashboard browser check was skipped)")
+    else:
+        out = subprocess.run(["node", f"{ROOT}/pw.js"], capture_output=True, text=True, timeout=60)
+        try: res = json.loads(out.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError): res = {"errs": [out.stderr[-600:]]}
+        check("D28. the dashboard's Discord section: online, the add-bot link, who's linked, show/hide per project",
+              not res.get("errs") and "online as ReaSyncBot" in res.get("st", "") and "Add the bot" in res.get("info", "")
+              and "Alice = @alice_d" in res.get("info", "") and "show on Discord" in res.get("rows", "") and "hide from Discord" in res.get("rows", ""), res)
     t5 = time.time()
     api("/api/discord", {"token": None, "channel": "556"})
     for _ in range(60):

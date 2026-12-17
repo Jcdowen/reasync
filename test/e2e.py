@@ -1026,7 +1026,7 @@ try:
         untitled = "title" not in str(ex)
     check("P1. ...and a title", not untitled)
     check("P1. the server code checks out", LA.check_server(lcfg))
-    pname, code2 = LA.create_project(lcfg, "Second Song", "Alice")
+    pname, code2, _ = LA.create_project(lcfg, "Second Song", "Alice")
     check("P2. 'New project' makes a titled project with its own short code", pname == "Second Song" and code2 != code
           and _rb.parse_project_code(code2)[0] == 2 and len(code2) == 15, (pname, code2))
     check("P2. ...and the code works for joining (the launcher checks it)", LA.project_name_for(lcfg, code2) == "Second Song")
@@ -1092,7 +1092,7 @@ try:
     # a new project started from the song that's open in REAPER
     G = Reaper("Gina")
     G.run('M.add_track("GinasSong"); M.add_midi("GinasSong", 1, 2, "gina"); M.projfn = "/music/gina.rpp"')
-    _, code3 = LA.create_project(lcfg, "Gina's Song", "Gina")
+    _, code3, _ = LA.create_project(lcfg, "Gina's Song", "Gina")
     os.makedirs(f"{ROOT}/Gina/ReaSync", exist_ok=True)
     json.dump({"seq": 1, "project_id": _rb.parse_project_code(code3)[0], "project_name": "Gina's Song", "code": code3,
                "rpp": "", "use_current": True}, open(f"{ROOT}/Gina/ReaSync/launch.json", "w"))
@@ -1195,7 +1195,7 @@ try:
     open(f"{src}/Old Song.rpp", "w").write("TRACK {G-KK-1} 0 |Kick\nAUDIO {G-KK-1} 1 1 Audio/kick.wav\n")
     open(f"{src}/Audio/kick.wav", "wb").write(kick); open(f"{src}/Old Song.rpp-bak", "w").write("old")
     open(f"{src}/Audio/kick.wav.reapeaks", "w").write("peaks"); open(f"{src}/Backups/x.rpp", "w").write("x")
-    _, code5 = LA.create_project(lcfg, "Kick Test", "Jo")
+    _, code5, _ = LA.create_project(lcfg, "Kick Test", "Jo")
     newrpp = LA.import_project(f"{src}/Old Song.rpp", "Kick Test")
     check("LA9. 'from a saved project' copies its folder into the new project's session folder",
           newrpp == f"{jroot}/Kick Test/Kick Test.rpp" and open(f"{jroot}/Kick Test/Audio/kick.wav", "rb").read() == kick, newrpp)

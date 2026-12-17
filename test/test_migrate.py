@@ -3,6 +3,10 @@ REPO = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))   # the re
 APP = REPO + "/ReaSync"                                                  # what ships
 """0.3 client -> temp migration bridge (9339-style) -> update -> moves to the 1.0 server by itself."""
 import json, os, shutil, subprocess, sys, time
+if not os.path.exists("/tmp/v03/ReaSync/reasync_bridge.py"):   # (an unpacked ReaSync 0.3, to migrate from)
+    print("skipped: needs a ReaSync 0.3 install unpacked in /tmp/v03")
+    print("0/0 passed")
+    sys.exit(0)
 ROOT = "/tmp/mig"; NEW = APP
 shutil.rmtree(ROOT, ignore_errors=True); os.makedirs(ROOT)
 results = []

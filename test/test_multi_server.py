@@ -17,7 +17,7 @@ time.sleep(1.5)
 base = f"{ROOT}/appdata/REAPER/ReaSync"; os.makedirs(base)
 json.dump({"username": "Tester", "server_code": scA, "server": "", "projects": [{"name": "Alpha Song", "code": a1, "last": 5}]},
           open(f"{base}/launcher.json", "w"))
-env = dict(os.environ, APPDATA=f"{ROOT}/appdata")
+env = dict(os.environ, APPDATA=f"{ROOT}/appdata", XDG_CONFIG_HOME=f"{ROOT}/appdata")   # (Windows / Linux)
 h = subprocess.Popen([sys.executable, f"{APP}/reasync_launcher.py", "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                      env=env, text=True, encoding="utf-8")
 n = 0
