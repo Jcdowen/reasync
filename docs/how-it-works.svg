@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 L10 5 L0 10 z" fill="#8a8a96"/>
+    </marker>
+    <linearGradient id="srv" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2a1c1e"/><stop offset="1" stop-color="#1e1e24"/>
+    </linearGradient>
+  </defs>
+  <rect width="960" height="400" rx="16" fill="#141418"/>
+
+  <!-- PCs -->
+  <g font-size="14" fill="#e8e8ec">
+    <g transform="translate(30,40)">
+      <rect width="250" height="84" rx="10" fill="#1e1e24" stroke="#3a3a44"/>
+      <circle cx="22" cy="26" r="6" fill="#e0453c"/>
+      <text x="36" y="31" font-weight="600">Alex's PC</text>
+      <text x="16" y="56" fill="#9a9aa6" font-size="12.5">REAPER + ReaSync</text>
+      <text x="16" y="73" fill="#9a9aa6" font-size="12.5">recording vocals</text>
+    </g>
+    <g transform="translate(30,158)">
+      <rect width="250" height="84" rx="10" fill="#1e1e24" stroke="#3a3a44"/>
+      <circle cx="22" cy="26" r="6" fill="#4aa3df"/>
+      <text x="36" y="31" font-weight="600">Sam's PC</text>
+      <text x="16" y="56" fill="#9a9aa6" font-size="12.5">REAPER + ReaSync</text>
+      <text x="16" y="73" fill="#9a9aa6" font-size="12.5">editing drums</text>
+    </g>
+    <g transform="translate(30,276)">
+      <rect width="250" height="84" rx="10" fill="#1e1e24" stroke="#3a3a44"/>
+      <circle cx="22" cy="26" r="6" fill="#5cc48a"/>
+      <text x="36" y="31" font-weight="600">Jo's PC</text>
+      <text x="16" y="56" fill="#9a9aa6" font-size="12.5">REAPER + ReaSync</text>
+      <text x="16" y="73" fill="#9a9aa6" font-size="12.5">mixing</text>
+    </g>
+  </g>
+
+  <!-- links to the server -->
+  <g stroke="#8a8a96" stroke-width="2" fill="none">
+    <path d="M282 82 C 340 82, 340 170, 392 178" marker-start="url(#a)" marker-end="url(#a)"/>
+    <path d="M282 200 L 392 200" marker-start="url(#a)" marker-end="url(#a)"/>
+    <path d="M282 318 C 340 318, 340 230, 392 222" marker-start="url(#a)" marker-end="url(#a)"/>
+  </g>
+  <g font-size="11.5" fill="#9a9aa6" text-anchor="middle">
+    <text x="337" y="190">edits, audio,</text>
+    <text x="337" y="216">chat (TLS)</text>
+  </g>
+
+  <!-- server -->
+  <g transform="translate(396,96)">
+    <rect width="250" height="208" rx="12" fill="url(#srv)" stroke="#c9352e" stroke-width="1.5"/>
+    <circle cx="24" cy="30" r="6" fill="#e0453c"/>
+    <text x="38" y="35" font-size="16" font-weight="700" fill="#e8e8ec">ReaSync server</text>
+    <text x="18" y="58" font-size="12" fill="#9a9aa6">a PC or box at home (Ubuntu / Docker)</text>
+    <g font-size="13" fill="#e8e8ec">
+      <text x="18" y="92">• the project as it is now</text>
+      <text x="18" y="116">• every audio file</text>
+      <text x="18" y="140">• history and restore points</text>
+      <text x="18" y="164">• chat and who's online</text>
+      <text x="18" y="188">• proxies for big files</text>
+    </g>
+  </g>
+
+  <!-- server to the side panels -->
+  <g stroke="#8a8a96" stroke-width="2" fill="none">
+    <path d="M648 150 C 690 150, 690 100, 718 100" marker-end="url(#a)"/>
+    <path d="M648 250 C 690 250, 690 300, 718 300" marker-end="url(#a)"/>
+  </g>
+
+  <g transform="translate(722,52)">
+    <rect width="208" height="96" rx="10" fill="#1e1e24" stroke="#3a3a44"/>
+    <text x="16" y="30" font-size="14" font-weight="600" fill="#e8e8ec">Web dashboard</text>
+    <text x="16" y="54" font-size="12.5" fill="#9a9aa6">stats, connections,</text>
+    <text x="16" y="71" font-size="12.5" fill="#9a9aa6">projects, one-click</text>
+    <text x="16" y="88" font-size="12.5" fill="#9a9aa6">upgrades (LAN only)</text>
+  </g>
+  <g transform="translate(722,252)">
+    <rect width="208" height="96" rx="10" fill="#1e1e24" stroke="#5865f2"/>
+    <text x="16" y="30" font-size="14" font-weight="600" fill="#e8e8ec">Discord</text>
+    <text x="16" y="54" font-size="12.5" fill="#9a9aa6">a post per project with</text>
+    <text x="16" y="71" font-size="12.5" fill="#9a9aa6">a picture of it, Request</text>
+    <text x="16" y="88" font-size="12.5" fill="#9a9aa6">to join, Rich Presence</text>
+  </g>
+</svg>
