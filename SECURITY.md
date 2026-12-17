@@ -29,5 +29,5 @@ ReaSync is made for a group of people who know each other and share a server.
 
 ## Known limits
 
-- **Session traffic is not encrypted.** Edits, chat and audio travel in plain TCP. Codes are safe, and updates are signed, but someone who can watch or change your network traffic could see a session or tamper with its edits. To avoid that, run the server on a VPN such as Tailscale or WireGuard.
+- **Encryption uses the server's own certificate (1.4.0+).** Traffic is TLS, but the certificate is self-made, not checked against a CA. A man in the middle is stopped by channel binding: every code proof is bound to the sha256 of the certificate the client saw, so a relay with its own certificate can't use it. A client that has seen a server encrypt never falls back to plain text for it. An active attacker on your very first connection to a new server could keep that one connection unencrypted; after that the client insists on TLS. Clients before 1.4.0 still talk plain text.
 - **Project members are trusted with the project.** A member can delete or change anything in it (the server keeps history and snapshots), and can send any kind of file into the session folder. ReaSync never runs those files.

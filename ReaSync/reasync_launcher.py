@@ -15,6 +15,7 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,33 @@ def safe_name(s):
     return out or "Session"
 
 
+AUDIO_EXT = {".wav", ".mp3", ".flac", ".ogg", ".aif", ".aiff", ".m4a", ".opus", ".wv", ".mid", ".midi"}
+
+
+def local_media_bytes(name):
+    """How much audio of this project is already on this PC (its session folder)."""
+    total = 0
+    try:
+        for f in (sessions_root() / safe_name(name)).rglob("*"):
+            if f.suffix.lower() in AUDIO_EXT and f.is_file():
+                total += f.stat().st_size
+    except OSError:
+        pass
+    return total
+
+
+def write_transfer_settings(cfg):
+    """transfer.json for the bridge (it reads it twice a second)."""
+    try:
+        BASE.mkdir(parents=True, exist_ok=True)
+        tmp = BASE / "transfer.tmp"
+        tmp.write_text(json.dumps({"paused": bool(cfg.get("transfers_paused")),
+                                   "up_kbps": int(cfg.get("upload_limit_kbps") or 0)}), encoding="utf-8")
+        os.replace(tmp, BASE / "transfer.json")
+    except OSError:
+        pass
+
+
 def sessions_root():
     try:
         root = json.loads((BASE / "config.json").read_text(encoding="utf-8")).get("media_root")
@@ -128,6 +156,55 @@ def sessions_root():
     return BASE / "Shared Media"
 
 
+# ----------------------------------------------------------------------------- several servers
+# launcher.json keeps "servers": [{"code", "name", "address"}] and each project's "server" (its server
+# code). "server_code"/"server" stay the first server's, so older launchers keep working with it.
+def server_key(code):
+    """One spelling per server (codes can be pasted in other cases or with spaces)."""
+    sc = rb.parse_server_code(code or "")
+    return rb.make_server_code(sc[0], sc[1], bytes.fromhex(sc[2])) if sc else ""
+
+
+def server_list(cfg):
+    """The servers, moving an older single-server launcher.json over the first time. Changes cfg."""
+    if not isinstance(cfg.get("servers"), list):
+        cfg["servers"] = []
+        if server_key(cfg.get("server_code")):
+            sc = rb.parse_server_code(cfg["server_code"])
+            cfg["servers"].append({"code": server_key(cfg["server_code"]), "name": sc[0],
+                                   "address": cfg.get("server", "")})
+    cfg["servers"] = [x for x in cfg["servers"] if isinstance(x, dict) and server_key(x.get("code"))]
+    for x in cfg["servers"]:
+        x["code"] = server_key(x["code"])   # (one spelling, so the window can match projects to servers)
+    first = cfg["servers"][0]["code"] if cfg["servers"] else ""
+    known = {x["code"] for x in cfg["servers"]}
+    for p in cfg["projects"]:
+        p["server"] = server_key(p.get("server"))
+        if p["server"] not in known:
+            p["server"] = first   # (from before there were several: it's on the one server)
+    cfg["server_code"] = first
+    cfg["server"] = cfg["servers"][0].get("address", "") if cfg["servers"] else ""
+    return cfg["servers"]
+
+
+def find_server(cfg, code):
+    k = server_key(code)
+    return next((x for x in server_list(cfg) if server_key(x["code"]) == k), None)
+
+
+def for_server(cfg, code):
+    """cfg as the server-talk functions expect it, for one server."""
+    srv = find_server(cfg, code)
+    if not srv:
+        raise ConnectionError("that server isn't in your list any more - add it again in Settings")
+    return dict(cfg, server_code=srv["code"], server=srv.get("address", ""))
+
+
+def server_display(srv):
+    sc = rb.parse_server_code(srv.get("code", ""))
+    return srv.get("address") or (f"{sc[0]}:{sc[1]}" if sc else "")
+
+
 # ----------------------------------------------------------------------------- server talk
 def server_addr(cfg):
     """Where the server is: the address override if set, else the one in the server code."""
@@ -139,18 +216,114 @@ def server_addr(cfg):
     return sc[0], sc[1]
 
 
-def _connect(cfg):
-    host, port = server_addr(cfg)
+def _open(host, port, use_tls):
     s = socket.create_connection((host, port), timeout=8)
+    binding = ""
+    if use_tls:
+        try:
+            s = rb.tls_client_context().wrap_socket(s, server_hostname="reasync")
+        except (ssl.SSLError, OSError):
+            s.close()
+            raise
+        binding = rb.tls_binding(s)
+        if not binding:
+            s.close()
+            raise ConnectionError("the encrypted connection showed no certificate")
     f = s.makefile("rwb")
     ch = json.loads(f.readline() or b"{}")
+    return s, f, ch, binding
+
+
+def _connect(cfg):
+    """Connect and read the challenge - encrypted when the server can. The challenge's nonce comes back
+    already bound to the server's certificate (rb.bind_nonce), so every proof made with it is too."""
+    host, port = server_addr(cfg)
+    use_tls = rb.tls_known(host, port)
+    s, f, ch, binding = _open(host, port, use_tls)
+    if not use_tls and ch.get("type") == "challenge" and ch.get("tls"):
+        rb.tls_remember(host, port)   # (from now on, only encrypted)
+        s.close()
+        s, f, ch, binding = _open(host, port, True)
     if ch.get("type") != "challenge":
         s.close()
         raise ConnectionError(ch.get("error", "not a ReaSync server"))
     if ch.get("proto") != rb.PROTO:
         s.close()
         raise ConnectionError("the server runs a different ReaSync version")
+    ch["nonce"] = rb.bind_nonce(ch["nonce"], binding)
+    ch["encrypted"] = bool(binding)
     return s, f, ch
+
+
+def test_connection(cfg):
+    """Settings > Test connection: each step in plain words. Returns [{ok: True/False/None, text, hint}]."""
+    out = []
+
+    def step(ok, text, hint=""):
+        out.append({"ok": ok, "text": text, "hint": hint})
+        return ok
+
+    try:
+        host, port = server_addr(cfg)
+    except (ConnectionError, ValueError) as e:
+        step(False, str(e))
+        return out
+    try:
+        t = time.monotonic()
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        ips = sorted({i[4][0] for i in infos})
+        step(True, f"Found the address {host}" + (f" ({ips[0]})" if ips and ips[0] != host else ""))
+    except OSError:
+        step(False, f"Can't find {host}", "Check your internet connection. If the server's address changed, ask its owner "
+                                         "for a new server code, or set the address override below.")
+        return out
+    times = []
+    for _ in range(3):
+        t = time.monotonic()
+        try:
+            c = socket.create_connection((host, port), timeout=6)
+        except ConnectionRefusedError:
+            step(False, f"{host} answered, but nothing is listening on port {port}",
+                 "The ReaSync server isn't running, or it uses another port. Ask the owner to check it "
+                 "(on the server: reasync status).")
+            return out
+        except (socket.timeout, TimeoutError):
+            step(False, f"No answer from {host}:{port} (waited 6 seconds)",
+                 "The server is off, or a firewall/router is blocking the port. The owner may need to forward "
+                 f"port {port} on their router (or allow it in the firewall: sudo ufw allow {port}/tcp).")
+            return out
+        except OSError as e:
+            step(False, f"Couldn't reach {host}:{port} ({e.strerror or e})",
+                 "Check your internet connection, or whether a VPN or firewall on this PC is in the way.")
+            return out
+        times.append((time.monotonic() - t) * 1000)
+        c.close()
+    ms = sorted(times)[1]
+    feel = "great" if ms < 40 else "fine" if ms < 120 else "slow - edits will take a moment to arrive"
+    step(True, f"Reached the server - {ms:.0f} ms round trip ({feel})")
+    try:
+        s, f, ch = _connect(cfg)
+        s.close()
+    except ssl.SSLError as e:
+        step(False, "The encrypted connection failed", f"The server used to encrypt but doesn't now ({e.reason or e}). "
+                    "Ask its owner to check that openssl is installed there, or update ReaSync on the server.")
+        return out
+    except (ConnectionError, ValueError, OSError) as e:
+        step(False, "It isn't answering like a ReaSync server", f"{e}. Something else may be using port {port}.")
+        return out
+    step(True, f"It's a ReaSync server: {ch.get('name') or 'ReaSync server'}")
+    if ch.get("encrypted"):
+        step(True, "The connection is encrypted")
+    else:
+        step(None, "The connection isn't encrypted", "This server runs an older ReaSync (or has no openssl). It works, "
+                   "but people on the same network could read the traffic. Updating the server turns encryption on.")
+    try:
+        _admin(cfg, {"action": "check"})
+        step(True, "Your server code is right")
+    except ConnectionError as e:
+        step(False, "The server code isn't right" if "code" in str(e) else f"The server said no: {e}",
+             "Ask the server's owner for the server code again (on the server: reasync code).")
+    return out
 
 
 def _admin(cfg, req):
@@ -208,7 +381,7 @@ def _update_request(cfg, action):
 
 def files_missing(folder=None):
     folder = folder or HERE
-    return any(not (folder / n).is_file() for n in rb.UPDATE_FILES)
+    return any(not (folder / n).is_file() for n in rb.platform_files())
 
 
 def check_update(cfg):
@@ -257,9 +430,7 @@ def apply_update(files, folder=None):
             return False, f"copying the files failed (code {code})"
         return True, ""
     for name, data in files.items():
-        tmp = folder / (name + ".new")
-        tmp.write_bytes(data)
-        os.replace(tmp, folder / name)
+        rb.replace_file(folder / name, data)
     return True, ""
 
 
@@ -317,6 +488,29 @@ def presence(cfg, codes):
         if rep.get("type") != "presence":
             raise ConnectionError(rep.get("error", "this server doesn't report who's online yet"))
         return int(rep.get("online") or 0), {by_id[k]: v for k, v in (rep.get("projects") or {}).items() if k in by_id}
+    finally:
+        s.close()
+
+
+def project_admin(cfg, code, req):
+    """An admin request about one project, proven with that project's code (restore points)."""
+    sc = rb.parse_server_code(cfg.get("server_code", ""))
+    prj = rb.parse_project_code(code)
+    if not sc or not prj:
+        raise ConnectionError("that project's codes aren't right")
+    s, f, ch = _connect(cfg)
+    try:
+        req = dict(req, type="admin", key_mac=hmac.new(sc[2].encode(), ch["nonce"].encode(), hashlib.sha256).hexdigest(),
+                   project={"id": prj[0], "mac": hmac.new(prj[1].encode(), ch["nonce"].encode(), hashlib.sha256).hexdigest()})
+        f.write((json.dumps(req) + "\n").encode())
+        f.flush()
+        s.settimeout(30)
+        rep = json.loads(f.readline() or b"{}")
+        if rep.get("type") == "error":
+            raise ConnectionError(rep.get("error", "the server said no"))
+        if not rep:
+            raise ConnectionError("this server doesn't have restore points yet - it needs ReaSync 1.4.0")
+        return rep
     finally:
         s.close()
 
@@ -416,7 +610,12 @@ try {
     foreach ($f in $c.files) {
         $src = Join-Path $c.source $f
         if (Test-Path -LiteralPath $src) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $dest $f) -Force
+            $to = Join-Path $dest $f
+            if ($f -like '*.exe' -and (Test-Path -LiteralPath $to)) {   # (a running program can be renamed, not overwritten)
+                Remove-Item -LiteralPath ($to + '.old') -Force -ErrorAction SilentlyContinue
+                Move-Item -LiteralPath $to -Destination ($to + '.old') -Force
+            }
+            Copy-Item -LiteralPath $src -Destination $to -Force
         }
     }
     [System.IO.File]::WriteAllText((Join-Path $dest 'uninstall.ps1'), [string]$c.uninstall, $utf8)
@@ -474,15 +673,18 @@ try {
         $s.Save()
     }
     $launcher = '"' + (Join-Path $dest 'reasync_launcher.py') + '"'
+    $app, $appArgs = $c.pythonw, $launcher
+    $exe = Join-Path $dest 'ReaSync.exe'
+    if (Test-Path -LiteralPath $exe) { $app, $appArgs = $exe, '' }   # the launcher window (it finds Python in install.json)
     $sm = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\ReaSync'
     New-Item -ItemType Directory -Force -Path $sm | Out-Null
-    New-Shortcut (Join-Path $sm 'ReaSync.lnk') $c.pythonw $launcher 'Live-sync REAPER projects with your friends'
+    New-Shortcut (Join-Path $sm 'ReaSync.lnk') $app $appArgs 'Live-sync REAPER projects with your friends'
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     New-Shortcut (Join-Path $sm 'Uninstall ReaSync.lnk') $ps ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $dest 'uninstall.ps1') + '"') 'Remove ReaSync'
     $readme = $ws.CreateShortcut((Join-Path $sm 'ReaSync help.lnk'))
     $readme.TargetPath = Join-Path $dest 'README.md'
     $readme.Save()
-    New-Shortcut (Join-Path $env:Public 'Desktop\ReaSync.lnk') $c.pythonw $launcher 'Live-sync REAPER projects with your friends'
+    New-Shortcut (Join-Path $env:Public 'Desktop\ReaSync.lnk') $app $appArgs 'Live-sync REAPER projects with your friends'
     # the old desktop shortcut (to ReaSync.bat) would start an old copy
     if ($c.user_desktop) {
         $oldlnk = Join-Path $c.user_desktop 'ReaSync.lnk'
@@ -533,6 +735,8 @@ try { $info = Get-Content -Raw -LiteralPath (Join-Path $dest 'install.json') | C
 Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
     Where-Object { $_.CommandLine -like '*reasync_*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Get-Process -Name ReaSync -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -like (Join-Path $dest '*') } | Stop-Process -Force
 
 # shortcuts and the Settings > Apps entry
 Remove-Item -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\ReaSync') -Recurse -Force
@@ -689,7 +893,7 @@ def python_for_bridge():
     return str(exe)
 
 
-def open_project(cfg, proj, reaper_path=""):
+def open_project(cfg, proj, reaper_path="", hidden=False):
     name = proj["name"]
     folder = sessions_root() / safe_name(name)
     rpp = folder / (safe_name(name) + ".rpp")
@@ -711,7 +915,10 @@ def open_project(cfg, proj, reaper_path=""):
     if cfg.get("server") and cfg.get("server_code"):
         args += ["--server-address", cfg["server"]]
     kw = {}
-    if os.name == "nt":
+    if os.name == "nt" and hidden:   # the new launcher window shows the bridge's log in its Log tab
+        kw = {"creationflags": subprocess.CREATE_NO_WINDOW, "stdout": subprocess.DEVNULL,
+              "stderr": subprocess.DEVNULL, "stdin": subprocess.DEVNULL}
+    elif os.name == "nt":
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         si.wShowWindow = 7   # SW_SHOWMINNOACTIVE
@@ -1150,7 +1357,7 @@ def run_gui(cfg, reaper_path, want_install=False, install_res=None):
             info = result.get("info")
             pending["info"] = info
             if info and rb.version_tuple(info["version"]) == rb.version_tuple(rb.VERSION):
-                gone = [n for n in rb.UPDATE_FILES if not (HERE / n).is_file()]
+                gone = [n for n in rb.platform_files() if not (HERE / n).is_file()]
                 upd_var.set(f"ReaSync {rb.VERSION} is missing {'a file' if len(gone) == 1 else 'some files'} "
                             f"({', '.join(gone[:3])}) - the server has {'it' if len(gone) == 1 else 'them'}")
                 upd_btn.configure(text="Fetch now")
@@ -1265,6 +1472,386 @@ def run_gui(cfg, reaper_path, want_install=False, install_res=None):
     root.mainloop()
 
 
+# ----------------------------------------------------------------------------- helper for ReaSync.exe
+EXE = HERE / "ReaSync.exe"
+
+
+def serve():
+    """ReaSync.exe (the launcher window) runs this as a hidden helper: one JSON request per line on stdin,
+    {"id", "cmd", "args"}; one answer per line on stdout, {"id", "ok", "result"|"error"}, plus
+    {"event": "progress", "id", "text"} while a long job runs. The window does the looks; everything that
+    talks to the server, updates or installs stays here, shared with the bridge."""
+    import threading
+    out_lock, cfg_lock = threading.Lock(), threading.RLock()
+    cfg = load_config()
+    server_list(cfg)
+    write_transfer_settings(cfg)   # (so a bridge started from here goes by the saved settings)
+    stdout = sys.stdout
+
+    def send(obj):
+        with out_lock:
+            stdout.write(json.dumps(obj) + "\n")
+            stdout.flush()
+
+    def project(code):
+        p = next((x for x in cfg["projects"] if x["code"] == code), None)
+        if not p:
+            raise ValueError("that project isn't in your list")
+        return p
+
+    def state(a, progress):
+        prof = load_profile()
+        with cfg_lock:
+            srvs = server_list(cfg)
+        return {"version": rb.VERSION, "base": str(BASE), "logs": str(BASE / "logs"), "here": str(HERE),
+                "username": cfg.get("username", ""), "projects": cfg["projects"],
+                "servers": [dict(x, display=server_display(x)) for x in srvs],
+                "reaper": cfg.get("reaper", ""), "server_set": bool(srvs),
+                "discord_presence": cfg.get("discord_presence", True),
+                "discord_show_project": cfg.get("discord_show_project", True),
+                "discord_user": cfg.get("discord_user", ""),
+                "color": prof.get("color") or default_color(cfg.get("username", "")),
+                "offer_install": os.name == "nt" and not running_installed() and not installed_launcher()
+                and cfg.get("install_declined") != rb.VERSION,
+                "reasync_running": reasync_running(),
+                "transfers_paused": bool(cfg.get("transfers_paused")),
+                "upload_limit_kbps": int(cfg.get("upload_limit_kbps") or 0)}
+
+    def transfers(a, progress):
+        with cfg_lock:
+            if "paused" in a:
+                cfg["transfers_paused"] = bool(a["paused"])
+            if "up_kbps" in a:
+                cfg["upload_limit_kbps"] = max(0, min(int(a["up_kbps"] or 0), 1_000_000))
+            save_config(cfg)
+            write_transfer_settings(cfg)
+        return state({}, progress)
+
+    def save(a, progress):
+        with cfg_lock:
+            for k in ("username", "reaper", "discord_presence", "discord_show_project"):
+                if k in a:
+                    cfg[k] = a[k].strip()[:200] if isinstance(a[k], str) else bool(a[k])
+            cfg["username"] = cfg.get("username", "")[:40]
+            if a.get("install_declined"):
+                cfg["install_declined"] = rb.VERSION
+            save_config(cfg)
+        return state({}, progress)
+
+    def set_color(a, progress):
+        save_color(str(a["hex"]).lower())
+        return True
+
+    def add_server(a, progress):
+        """Add a server (or, for one already in the list, check it again). Returns its code."""
+        code = server_key(a.get("code", ""))
+        if not code:
+            raise ValueError("that isn't a server code - they start with SRV-")
+        known = find_server(cfg, code)
+        trial = dict(cfg, server_code=code, server=(known or {}).get("address", ""))
+        try:
+            check_server(trial)
+        except (OSError, ConnectionError, ValueError) as e:
+            raise ConnectionError(f"couldn't reach that server: {e}. If its address changed, add it and set "
+                                  "its address in Settings.")
+        if not known:
+            with cfg_lock:
+                sc = rb.parse_server_code(code)
+                name = " ".join(str(a.get("name") or "").split())[:60] or sc[0]
+                cfg["servers"].append({"code": code, "name": name, "address": ""})
+                server_list(cfg)
+                save_config(cfg)
+        return code
+
+    def set_server(a, progress):   # (the first-run screen)
+        add_server(a, progress)
+        return state({}, progress)
+
+    def edit_server(a, progress):
+        with cfg_lock:
+            srv = find_server(cfg, a.get("code"))
+            if not srv:
+                raise ValueError("that server isn't in your list")
+            if "name" in a:
+                srv["name"] = " ".join(str(a["name"]).split())[:60] or srv["name"]
+            if "address" in a:
+                addr = str(a["address"]).strip()[:200]
+                if addr:
+                    host, port = rb.server_address(addr)
+                    if not host or any(c.isspace() for c in host) or not 0 < port < 65536:
+                        raise ValueError("the address override is a host name or IP, optionally with :port "
+                                         "(e.g. 192.168.1.50 or myserver.example.org:9340)")
+                srv["address"] = addr
+            if a.get("first"):
+                cfg["servers"].remove(srv)
+                cfg["servers"].insert(0, srv)
+            server_list(cfg)
+            save_config(cfg)
+        return state({}, progress)
+
+    def remove_server(a, progress):
+        with cfg_lock:
+            k = server_key(a.get("code"))
+            cfg["servers"] = [x for x in server_list(cfg) if server_key(x["code"]) != k]
+            cfg["projects"] = [p for p in cfg["projects"] if server_key(p.get("server")) != k]
+            server_list(cfg)
+            save_config(cfg)
+        return state({}, progress)
+
+    def join(a, progress):
+        text = str(a.get("text") or "")
+        srv_code = add_server({"code": text}, progress) if rb.parse_server_code(text) else ""
+        prj = rb.parse_project_code(text)
+        if not prj:
+            if srv_code:
+                return {"server_only": True}
+            raise ValueError("that doesn't look like a project code (ABCD-EFGH-JKLMN)")
+        if not server_list(cfg):
+            raise ConnectionError("add your server first: paste the server code you were given")
+        code = next((rb.format_project_code(w) for w in sorted(text.replace(",", " ").split(), key=lambda w: "-" not in w)
+                     if rb.parse_project_code(w) == prj), None)
+        # the invite's server, or whichever of yours knows this project
+        tries = [srv_code] if srv_code else [x["code"] for x in server_list(cfg)]
+        name, where, why = None, None, ""
+        for sc in tries:
+            try:
+                name, where = project_name_for(for_server(cfg, sc), code), sc
+                break
+            except (OSError, ConnectionError, ValueError) as e:
+                why = str(e)
+        if name is None:
+            raise ConnectionError(why if len(tries) == 1 else
+                                  "none of your servers knows that project code (mistyped, or it's on a server "
+                                  "you haven't added: paste the whole invite, it has the server code)")
+        with cfg_lock:
+            old = next((p for p in cfg["projects"] if p["code"] == code), None)
+            if old:
+                old["server"] = where
+            else:
+                cfg["projects"].append({"name": name, "code": code, "last": 0, "server": where})
+            save_config(cfg)
+        return {"name": name, "code": code}
+
+    def new_project(a, progress):
+        name = " ".join(str(a.get("name") or "").split())[:80]
+        if not name:
+            raise ValueError("give the project a title")
+        if looks_like_code(name):
+            return {"is_code": True, **join({"text": name}, progress)}
+        srvs = server_list(cfg)
+        if not srvs:
+            raise ConnectionError("add your server first: paste the server code you were given")
+        where = server_key(a.get("server")) or srvs[0]["code"]
+        scfg = for_server(cfg, where)
+        pname, code = create_project(scfg, name, cfg.get("username", ""))
+        proj = {"name": pname, "code": code, "last": 0, "server": where}
+        rpp = a.get("rpp") or ""
+        if rpp:
+            n, _ = import_plan(rpp)
+            import_project(rpp, pname, lambda k: progress(f"Copying the project... {k}/{n} files"))
+        with cfg_lock:
+            cfg["projects"].append(proj)
+            save_config(cfg)
+        return {"name": pname, "code": code, "invite": invite_text(scfg, proj), "imported": bool(rpp)}
+
+    def plan(a, progress):
+        n, size = import_plan(a["rpp"])
+        return {"files": n, "bytes": size}
+
+    def remove(a, progress):
+        with cfg_lock:
+            cfg["projects"] = [x for x in cfg["projects"] if x["code"] != a["code"]]
+            save_config(cfg)
+        return True
+
+    def invite(a, progress):
+        p = project(a["code"])
+        return invite_text(for_server(cfg, p.get("server")), p)
+
+    def open_(a, progress):
+        if not cfg.get("username"):
+            raise ValueError("pick your name first - it's what others see")
+        with cfg_lock:
+            p = project(a["code"])
+            scfg = for_server(cfg, p.get("server"))
+            p["last"] = time.time()
+            save_config(cfg)
+        return open_project(scfg, p, cfg.get("reaper", ""), hidden=True)
+
+    def presence_(a, progress):
+        """Every server at once (one that's down doesn't hold up the others)."""
+        import concurrent.futures as cf
+        srvs = server_list(cfg)
+
+        def one(srv):
+            codes = [p["code"] for p in cfg["projects"] if server_key(p.get("server")) == server_key(srv["code"])]
+            try:
+                n, projects = presence(for_server(cfg, srv["code"]), codes)
+                return srv["code"], {"online": n, "projects": projects, "error": ""}
+            except (OSError, ConnectionError, ValueError) as e:
+                return srv["code"], {"online": None, "projects": {}, "error": str(e) or type(e).__name__}
+        with cf.ThreadPoolExecutor(max_workers=max(1, len(srvs))) as ex:
+            by = dict(ex.map(one, srvs))
+        merged = {}
+        for v in by.values():
+            merged.update(v["projects"])
+        names = {p["code"]: p["name"] for p in cfg["projects"]}
+        try:
+            fr = json.loads((BASE / "full_res.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            fr = {}
+        for code, v in merged.items():   # (what's already here, to tell what joining would download)
+            if "bytes" in v and code in names:
+                v["local_bytes"] = local_media_bytes(names[code])
+                prj = rb.parse_project_code(code)
+                v["full_res"] = bool(isinstance(fr, dict) and prj and fr.get(str(prj[0])))
+        return {"online": sum(v["online"] or 0 for v in by.values()), "projects": merged, "servers": by}
+
+    upd = {"from": None}
+
+    def check_update_(a, progress):
+        """Asks every server (each signs its answer) and goes by the newest; the files come from GitHub."""
+        info, why, reached = None, None, False
+        for srv in server_list(cfg):
+            try:
+                got = check_update(for_server(cfg, srv["code"]))
+                reached = True
+            except (OSError, ConnectionError, ValueError) as e:
+                why = e
+                continue
+            if got and (not info or rb.version_tuple(got["version"]) > rb.version_tuple(info["version"])):
+                info, upd["from"] = got, srv["code"]
+        if not reached and why is not None:
+            raise why
+        if not info:
+            return None
+        gone = [n for n in rb.platform_files() if not (HERE / n).is_file()]
+        same = rb.version_tuple(info["version"]) == rb.version_tuple(rb.VERSION)
+        return {"version": info["version"], "missing": gone if same else []}
+
+    def update(a, progress):
+        progress("Downloading the update from GitHub...")
+        srvs = server_list(cfg)
+        where = upd["from"] if upd["from"] and find_server(cfg, upd["from"]) else (srvs[0]["code"] if srvs else "")
+        ver, files = download_update(for_server(cfg, where))
+        progress("Installing..." + (" Windows will ask for permission." if running_installed() else ""))
+        ok, msg = apply_update(files)
+        if not ok:
+            raise ConnectionError(msg)
+        launcher_log(f"updated to ReaSync {ver} from the launcher")
+        last = max(cfg["projects"], key=lambda p: p.get("last", 0), default=None)
+        if reasync_running() and last:   # ReaSync in REAPER restarts on the new version
+            try:
+                open_project(for_server(cfg, last.get("server")), last, cfg.get("reaper", ""), hidden=True)
+            except (OSError, ConnectionError):
+                pass
+        return {"version": ver}
+
+    def link(a, progress):
+        if not cfg.get("username"):
+            raise ValueError("pick your name first")
+        srvs = server_list(cfg)
+        where = server_key(a.get("server")) or (srvs[0]["code"] if srvs else "")
+        who = discord_link(for_server(cfg, where), str(a.get("code") or "").strip(), cfg["username"])
+        with cfg_lock:
+            cfg["discord_user"] = who
+            save_config(cfg)
+        return who
+
+    def install(a, progress):
+        if reaper_running():
+            raise ConnectionError("please close REAPER first (save your project), then try again")
+        progress("Installing... Windows will ask for permission.")
+        ok, msg = install_windows(BASE.parent, cfg.get("reaper", ""))
+        if not ok:
+            raise ConnectionError(msg or "the install didn't finish")
+        exe = PF_DIR / "ReaSync.exe"
+        if not exe.is_file():   # (no launcher window in this copy: the classic one opens instead)
+            start_installed(cfg.get("reaper", ""))
+            return {"message": msg, "exe": ""}
+        return {"message": msg, "exe": str(exe)}
+
+    def test_server(a, progress):
+        code = server_key(a.get("server"))
+        if not find_server(cfg, code):
+            raise ValueError("that server isn't in your list")
+        progress("Testing the connection...")
+        return test_connection(for_server(cfg, code))
+
+    def proj_and_cfg(a):
+        code = str(a.get("code") or "")
+        proj = next((p for p in cfg["projects"] if p["code"] == code), None)
+        if not proj:
+            raise ValueError("that project isn't in your list")
+        return proj, for_server(cfg, proj.get("server"))
+
+    def restore_points(a, progress):
+        proj, c = proj_and_cfg(a)
+        rep = project_admin(c, proj["code"], {"action": "restore_points"})
+        return {"points": rep.get("points") or [], "every": rep.get("every") or 600}
+
+    def restore(a, progress):
+        proj, c = proj_and_cfg(a)
+        progress("Restoring...")
+        project_admin(c, proj["code"], {"action": "restore", "name": str(a.get("name") or ""),
+                                        "by": cfg.get("username") or "someone"})
+        launcher_log(f"restored \"{proj['name']}\" to {a.get('name')}")
+        return {"ok": True}
+
+    def is_code(a, progress):
+        return looks_like_code(str(a.get("text") or ""))
+
+    cmds = {"state": state, "save": save, "set_color": set_color, "set_server": set_server, "add_server": add_server,
+            "edit_server": edit_server, "remove_server": remove_server, "join": join,
+            "new_project": new_project, "import_plan": plan, "remove": remove, "invite": invite, "open": open_,
+            "presence": presence_, "check_update": check_update_, "update": update, "discord_link": link,
+            "install": install, "looks_like_code": is_code, "test_server": test_server,
+            "transfers": transfers, "restore_points": restore_points, "restore": restore}
+
+    def run(req):
+        rid = req.get("id")
+        fn = cmds.get(req.get("cmd"))
+
+        def progress(text):
+            send({"event": "progress", "id": rid, "text": text})
+        try:
+            if not fn:
+                raise ValueError(f"unknown command {req.get('cmd')!r}")
+            send({"id": rid, "ok": True, "result": fn(req.get("args") or {}, progress)})
+        except (OSError, ConnectionError, ValueError, KeyError) as e:
+            send({"id": rid, "ok": False, "error": str(e) or type(e).__name__})
+        except Exception as e:   # (never let one request take the helper down)
+            import traceback
+            launcher_log("ERROR in " + str(req.get("cmd")) + "\n" + traceback.format_exc())
+            send({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+
+    launcher_log(f"helper for ReaSync.exe started (ReaSync {rb.VERSION})")
+    for line in sys.stdin:
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(req, dict):
+            threading.Thread(target=run, args=(req,), daemon=True).start()
+
+
+def start_exe(a):
+    """Hand over to the launcher window (ReaSync.exe) if it's here. False if it isn't (or won't start)."""
+    if os.name != "nt" or not EXE.is_file() or a.tk:
+        return False
+    args = [str(EXE), "--python", python_for_bridge()]
+    if a.reaper:
+        args += ["--reaper", a.reaper]
+    if a.install:
+        args += ["--install"]
+    try:
+        subprocess.Popen(args, cwd=str(HERE))
+        return True
+    except OSError as e:
+        launcher_log(f"couldn't start ReaSync.exe ({e}) - using the classic window")
+        return False
+
+
 def file_version(path):
     try:
         for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1281,7 +1868,14 @@ def main():
     ap.add_argument("--newer-than", default="", help=argparse.SUPPRESS)  # ReaSync.bat: exit 0 if our files may replace that folder's
     ap.add_argument("--install", action="store_true", help="offer to install into Program Files right away")
     ap.add_argument("--res", default="", help="REAPER's resource folder (ReaSync.bat passes it)")
+    ap.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)   # the helper ReaSync.exe runs
+    ap.add_argument("--tk", action="store_true", help="use the classic window instead of ReaSync.exe")
     a = ap.parse_args()
+    if a.serve:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdin.reconfigure(encoding="utf-8")
+        serve()
+        return
     if a.newer_than:
         mine = file_version(HERE / "reasync_bridge.py")
         theirs = file_version(Path(a.newer_than) / "reasync_bridge.py")
@@ -1298,6 +1892,8 @@ def main():
     if a.reaper and os.path.exists(a.reaper):
         cfg["reaper"] = a.reaper
         save_config(cfg)
+    if start_exe(a):
+        return
     run_gui(cfg, a.reaper, want_install=a.install, install_res=Path(a.res) if a.res else None)
 
 

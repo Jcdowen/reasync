@@ -20,9 +20,19 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
     updates and runs Discord Rich Presence. Protocol: newline-delimited JSON with an HMAC
     challenge/response. Also has the code helpers (`make/parse_server_code`, `make/parse_project_code`)
     and `UPDATE_FILES`, the whitelist of what updates may write.
-  - `reasync_launcher.py`: Windows tkinter app. Project list with online counts, join/new/import,
-    settings, Discord link, in-window updates, and the Program Files installer (the `SETUP_PS1` and
-    `UNINSTALL_PS1` strings are generated from `windows/*.ps1` by `tools/embed_launcher.py`).
+  - `reasync_launcher.py`: the launcher's logic: server talk, join/new/import, in-window updates, and
+    the Program Files installer (the `SETUP_PS1` and `UNINSTALL_PS1` strings are generated from
+    `windows/*.ps1` by `tools/embed_launcher.py`). `--serve` is the hidden JSON-lines helper that
+    `ReaSync.exe` drives. If `ReaSync.exe` sits next to it, it hands over to it (`start_exe`); otherwise
+    (or with `--tk`) it shows the classic tkinter window.
+  - `ReaSync.exe`: the launcher window (Rust, egui), built from `launcher/` and not kept in git.
+    Projects (grouped by server), Chat & progress (reads `ui_state.json` and drops commands in `ui_cmd/`
+    like the REAPER panels; ReaSync.lua no longer opens its own chat window, but the panel script still
+    ships and e2e drives the chat through it), Log (tails `logs/*.log`) and Settings tabs. Several servers:
+    launcher.json has `servers` [{code, name, address}] and each project's `server`; `server_code`/`server`
+    mirror the first one so older launchers still work (`server_list`, `for_server`). It reads the bridge's `status.json` for the
+    LIVE bar and does everything else through the helper. It's in `UPDATE_FILES` but only counts on
+    Windows (`platform_files`); a running exe is renamed to `.old` before being replaced (`replace_file`).
   - `reasync_server.py`: asyncio server. It holds the authoritative project state (per-track `trev`,
     `shared_mix`, history, snapshots, media, chat) and handles the admin channel (new project, presence,
     update_info/update_get, discord_link). It installs updates dropped on the dashboard (`/api/update`),
@@ -38,12 +48,22 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   - `server/install_server.sh`: installs to /opt/reasync with data in /var/lib/reasync, plus a systemd
     unit (sandboxed: it can only write /var/lib/reasync), the `reasync` CLI and ufw rules.
   - `reasync_migrate.py`, `ReaSync - move 0.3 users.bat`: one-off migration from the old 0.3 host.
+- `launcher/`: the Rust source of `ReaSync.exe` (`cargo build --release`; `cargo test` for its unit tests).
 - `test/`: everything runs here on Linux with no REAPER. `e2e.py` loads ReaSync.lua into real Lua 5.4
   states (via ctypes) against `mock_reaper.lua`, with real bridge and server processes.
 - `tools/`: `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`, `make_logo.py` (draws the logo and
   writes every copy of it: PNG, .ico, dashboard, Discord; run `embed.py` after it).
 
 ## Rules that must not break
+- **Encryption (1.4.0+):** the server makes `data/tls/` with openssl and speaks TLS and plain text on one port
+  (`listen`/`sniff` peek for a TLS hello; old clients wait for the plain challenge). Every proof on a TLS connection uses
+  `rb.bind_nonce(nonce, sha256(cert))`, so a relay with its own certificate fails. Clients remember servers that
+  encrypt (`tls_servers.json`) and never go plain with them again. `--no-tls` turns it off.
+- **Proxies (1.4.0+):** the server makes `projects/<n>/proxies/<file>.proxy.opus` with ffmpeg for audio over
+  `PROXY_MIN` and `send_file` sends it (offer has `proxy_of`) to peers whose hello said `proxies` and not `full_res`.
+  The bridge stores it in `<session>/ReaSync Proxies/` and never maps it in `recv_paths`; ReaSync.lua plays it
+  with `P_EXT:reasync_proxy` = the original's path and reports that path in snapshots, so a proxy never syncs.
+  Full-res is per project in the bridge's `full_res.json` (`_full_res` op, `prefs` message).
 - **Security:** only files inside the session folder are ever sent or received. Updates only ever go to
   a strictly higher version (the same version only when the client reports `incomplete`, i.e. missing
   files). Only names in `UPDATE_FILES` are written. The server must prove it knows the server-code
@@ -63,7 +83,9 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   - Something the server needs that an older server's dashboard-update wouldn't copy (`SERVER_FILES`)
     can be found in `data/client` (see `load_discord`).
   - Test the path from the previous release (`test/fixtures/ReaSync-1.2.8.zip` is used for this).
-- **The bridge leaves the session when REAPER closes** (`reaper_watch`: only after REAPER was seen running).
+- **The bridge leaves the session when REAPER closes** (`reaper_watch`: only after REAPER was seen running)
+  **and the moment ReaSync stops** (ReaSync.lua writes a `_leave` op with its run id `K.RUN`; the bridge
+  disconnects but keeps running, and `rejoin_watch` rejoins when `reasync_alive.json` shows a new run).
 - **ReaSync must not affect REAPER when not in a multi-user session.** Never rebind Ctrl+Z (an old
   version did, and the launcher still removes that binding).
 - **Lua:** at most 200 locals in the main chunk, so new helpers go in the `K`, `U` and `timers` tables.
@@ -81,7 +103,8 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   1. `python3 tools/bump.py X.Y.Z`
   2. Run the embed tools.
   3. `sh test/run_all.sh`
-  4. `python3 tools/package.py` writes `dist/ReaSync-X.Y.Z.zip` and `-client.zip`.
+  4. `python3 tools/package.py` writes `dist/ReaSync-X.Y.Z.zip` and `-client.zip`. Run it on Windows: it
+     builds `ReaSync.exe` with cargo and puts it in both zips.
   5. Commit, push, and publish a GitHub release (`Jcdowen/reasync`) tagged `vX.Y.Z` with
      both zips attached: `gh release create vX.Y.Z dist/ReaSync-X.Y.Z.zip dist/ReaSync-X.Y.Z-client.zip`.
      This must come before step 6: clients (1.3.6+) download update files from this release

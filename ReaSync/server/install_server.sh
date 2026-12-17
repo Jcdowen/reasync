@@ -23,6 +23,8 @@ SRC="$HERE"
 [ -f "$SRC/reasync_server.py" ] || { echo "reasync_server.py not found next to this script"; exit 1; }
 
 command -v python3 >/dev/null || { apt-get update && apt-get install -y python3; }
+command -v openssl >/dev/null || { apt-get update && apt-get install -y openssl; }   # (for the encryption certificate)
+command -v ffmpeg >/dev/null || { apt-get update && apt-get install -y ffmpeg; }     # (makes the small proxies of big audio files)
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' || { echo "Python 3.8 or newer is needed"; exit 1; }
 
 echo "== ReaSync server: installing to /opt/reasync, data in /var/lib/reasync"

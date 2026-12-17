@@ -22,6 +22,7 @@ Standard library only, Python 3.8+.
 """
 import argparse
 import asyncio
+import ssl
 import base64
 import hashlib
 import io
@@ -45,7 +46,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.3.6"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.4.0"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 
@@ -70,6 +71,60 @@ def default_dir() -> Path:
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "REAPER"
     return base / "ReaSync"
+
+
+# ---------- encryption (1.4.0+) ----------
+# The server speaks TLS on its usual port (and plain text to older clients). Its certificate is its own
+# (made with openssl when it starts), so it isn't checked against a CA. Instead every code proved over an
+# encrypted connection is tied to the certificate this client saw ("channel binding": the nonce becomes
+# nonce:sha256(cert)): someone in the middle with their own certificate can't pass our proof on.
+# Once a server has said it can encrypt, this PC only ever talks to it encrypted (tls_servers.json).
+def _tls_file(base=None) -> Path:
+    return Path(base or default_dir()) / "tls_servers.json"
+
+
+def tls_known(host, port, base=None) -> bool:
+    try:
+        return f"{host}:{port}".lower() in json.loads(_tls_file(base).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def tls_remember(host, port, base=None):
+    try:
+        known = json.loads(_tls_file(base).read_text(encoding="utf-8"))
+        if not isinstance(known, dict):
+            known = {}
+    except (OSError, ValueError):
+        known = {}
+    known[f"{host}:{port}".lower()] = time.time()
+    try:
+        _tls_file(base).parent.mkdir(parents=True, exist_ok=True)
+        tmp = _tls_file(base).with_suffix(".tmp")
+        tmp.write_text(json.dumps(known), encoding="utf-8")
+        os.replace(tmp, _tls_file(base))
+    except OSError:
+        pass
+
+
+def tls_client_context() -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE      # (the binding below is what stops a man in the middle)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def tls_binding(ssl_object) -> str:
+    """sha256 of the certificate the other end showed (the same on both sides when nobody's in between)."""
+    if ssl_object is None:
+        return ""
+    der = ssl_object.getpeercert(binary_form=True) or b""
+    return hashlib.sha256(der).hexdigest() if der else ""
+
+
+def bind_nonce(nonce, binding) -> str:
+    return f"{nonce}:{binding}" if binding else str(nonce)
 
 
 LOG_DIR = None   # set by Bridge: <ReaSync folder>/logs  (bridge-YYYY-MM-DD.log, kept 14 days)
@@ -526,7 +581,37 @@ UPDATE_FILES = ["ReaSync.lua", "reasync_bridge.py", "reasync_launcher.py",
                 "ReaSync - Toggle rehearsal on selected tracks.lua", "ReaSync - Undo my last change.lua",
                 "ReaSync - Redo my last change.lua", "ReaSync.bat", "README.md",
                 "reasync_panel.lua", "ReaSync - Chat & progress.lua", "ReaSync - Rehearsal.lua",
-                "reasync_logo.png", "reasync.ico", "reasync_discord.py"]
+                "reasync_logo.png", "reasync.ico", "reasync_discord.py", "ReaSync.exe"]
+
+
+def _no_exe_marker(version):
+    return default_dir() / f".no_exe_{version}"
+
+
+def platform_files():
+    """The UPDATE_FILES this computer needs. ReaSync.exe (the launcher window) only on Windows, and not
+    if this version's release turned out not to have it (else every check would fetch it again)."""
+    skip_exe = os.name != "nt" or _no_exe_marker(VERSION).exists()
+    return [n for n in UPDATE_FILES if not (skip_exe and n.lower().endswith(".exe"))]
+
+
+def replace_file(dst: Path, data: bytes):
+    """Write a file in place. A running program (ReaSync.exe) can't be overwritten on Windows, but it can
+    be renamed: then the old one is moved to <name>.old first (removed the next time it starts)."""
+    tmp = dst.with_name(dst.name + ".new")
+    tmp.write_bytes(data)
+    try:
+        os.replace(tmp, dst)
+    except PermissionError:
+        if not dst.name.lower().endswith(".exe"):
+            raise
+        old = dst.with_name(dst.name + ".old")
+        try:
+            old.unlink()
+        except OSError:
+            pass
+        os.replace(dst, old)
+        os.replace(tmp, dst)
 
 
 # Where updates come from: the official GitHub release of the version the server names. The server
@@ -577,6 +662,12 @@ def fetch_release(version, wanted=None) -> dict:
     m = re.search(r'^VERSION = "([^"]+)"', bridge, re.M)
     if not m or m.group(1) != str(version):
         raise ValueError(f"the GitHub download isn't ReaSync {version}")
+    if "ReaSync.exe" in wanted and "ReaSync.exe" not in files and os.name == "nt":
+        try:   # (that release has no launcher window: don't count it as missing from now on)
+            default_dir().mkdir(parents=True, exist_ok=True)
+            _no_exe_marker(version).write_text("", encoding="utf-8")
+        except OSError:
+            pass
     return files
 
 
@@ -605,7 +696,7 @@ def build_id(manifest) -> str:
     return h.hexdigest()[:12]
 
 
-REAPER_CHECK_EVERY, REAPER_GONE_AFTER = 5, 10   # seconds: how the bridge notices REAPER was closed
+REAPER_CHECK_EVERY, REAPER_GONE_AFTER = 2, 2   # seconds: how the bridge notices REAPER was closed (or crashed)
 MAX_RECEIVE_FILE = 16 * 1024 ** 3   # biggest single file this computer takes from anyone
 MIN_FREE_DISK = 2 * 1024 ** 3       # never fill the disk below this
 MAX_INCOMING = 16
@@ -693,7 +784,12 @@ def run_elevated(file, params, cwd=None):
 ELEVATED_COPY_PS1 = r"""param([string]$Src, [string]$Dst, [string]$Ver)
 $ErrorActionPreference = 'Stop'
 Get-ChildItem -LiteralPath $Src -File | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Dst $_.Name) -Force
+    $to = Join-Path $Dst $_.Name
+    if ($_.Name -like '*.exe' -and (Test-Path -LiteralPath $to)) {   # (a running program can be renamed, not overwritten)
+        Remove-Item -LiteralPath ($to + '.old') -Force -ErrorAction SilentlyContinue
+        Move-Item -LiteralPath $to -Destination ($to + '.old') -Force
+    }
+    Copy-Item -LiteralPath $_.FullName -Destination $to -Force
 }
 $k = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ReaSync'
 if (Test-Path $k) { Set-ItemProperty -Path $k -Name DisplayVersion -Value $Ver }
@@ -889,6 +985,10 @@ class Bridge:
             "server": getattr(self.args, "project", None) is not None, "error": self.error, "project_id": getattr(self.args, "project", None),
             "name": self.display_name or self.name,
             "update": ({k: v for k, v in self.update.items() if k != "manifest"} if self.update else None),
+            "left": bool(getattr(self, "left", None)), "pid": os.getpid(),
+            "encrypted": bool(getattr(self, "_said_tls", False)),
+            "transfers_paused": bool(getattr(self, "xfer_paused", False)),
+            "full_res": self.full_res(),
             "transfers": self.transfers(), "backlog": {p.name: {"files": p.file_queue.qsize(), "edits": p.queue.qsize()}
                                                        for p in peers},
         }
@@ -907,7 +1007,8 @@ class Bridge:
             if x:
                 el = max(now - x["t0"], 0.05)
                 out.append({"dir": "out", "peer": p.name, "name": x["name"], "size": x["size"],
-                            "done": x["done"], "rate": 0 if x.get("waiting") else x["done"] / el,
+                            "done": x["done"], "rate": 0 if x.get("waiting") or x.get("paused") else x["done"] / el,
+                            "paused": bool(x.get("paused")),
                             "queued": p.file_queue.qsize(), "waiting": bool(x.get("waiting"))})
             elif p.file_queue.qsize():
                 out.append({"dir": "out", "peer": p.name, "name": "", "size": 0, "done": 0, "rate": 0,
@@ -939,6 +1040,7 @@ class Bridge:
                     except OSError:
                         pass
                 os._exit(0)
+            await self.read_transfer_settings()
             self.write_status()
             try:
                 self.update_rich_presence()
@@ -946,6 +1048,32 @@ class Bridge:
                 log(f"Rich Presence: {e!r}")
                 self.rpc_next = time.time() + 60
             await asyncio.sleep(0.5)
+
+    async def read_transfer_settings(self):
+        """transfer.json, written by the launcher: {"paused": bool, "up_kbps": KB/s (0 = no limit)}."""
+        try:
+            t = json.loads((self.dir / "transfer.json").read_text(encoding="utf-8"))
+            paused, up = bool(t.get("paused")), max(0, int(t.get("up_kbps") or 0))
+        except (OSError, ValueError, TypeError, AttributeError):
+            paused, up = False, 0
+        self.up_limit = up * 1024
+        if paused != getattr(self, "xfer_paused", False):
+            self.xfer_paused = paused
+            log("transfers paused" if paused else "transfers resumed")
+            if paused:   # stop what's coming in (it starts again from the beginning on resume)
+                for peer in list(self.peers.values()):
+                    for fid, inc in list(peer.incoming.items()):
+                        peer.incoming.pop(fid, None)
+                        try:
+                            inc["fh"].close()
+                        except OSError:
+                            pass
+                        inc["part"].unlink(missing_ok=True)
+                        log(f"paused: stopped downloading {inc['final'].name} ({inc['done'] / 1e6:.1f} MB had arrived)")
+                        try:
+                            await peer.send({"type": "file_stop", "id": fid})
+                        except (ConnectionError, OSError):
+                            pass
 
     def update_rich_presence(self):
         now = time.time()
@@ -1060,6 +1188,18 @@ class Bridge:
                         if op.get("actn") != self.my_pres.get("actn"):
                             self.my_act_at = time.time()
                         self.my_pres = op
+                leave = next((op for op in ops if isinstance(op, dict) and op.get("op") == "_leave"), None)
+                if leave is not None:
+                    await self.leave_session(leave)
+                    ops = [op for op in ops if not (isinstance(op, dict) and op.get("op") == "_leave")]
+                    if not ops:
+                        continue
+                fr = next((op for op in ops if isinstance(op, dict) and op.get("op") == "_full_res"), None)
+                if fr is not None:
+                    await self.set_full_res(bool(fr.get("on")))
+                    ops = [op for op in ops if not (isinstance(op, dict) and op.get("op") == "_full_res")]
+                    if not ops:
+                        continue
                 if any(isinstance(op, dict) and op.get("op") == "_update" for op in ops):
                     self.start_update()
                     ops = [op for op in ops if not (isinstance(op, dict) and op.get("op") == "_update")]
@@ -1068,7 +1208,8 @@ class Bridge:
                 need = [n for op in ops if isinstance(op, dict) and op.get("op") == "need_media"
                         for n in (op.get("names") or [])]
                 if need:
-                    self.handle_need(need, None)
+                    if not getattr(self, "xfer_paused", False):
+                        self.handle_need(need, None)
                     ops = [op for op in ops if not (isinstance(op, dict) and op.get("op") == "need_media")]
                     if not ops:
                         continue
@@ -1226,12 +1367,26 @@ class Bridge:
                         log(f"stopped sending {p.name} to {peer.name}: its track/items were deleted "
                             f"({peer.out_xfer['done'] / 1e6:.1f} of {size / 1e6:.1f} MB sent)")
                         return
+                    if getattr(self, "xfer_paused", False):   # (the server keeps the half file meanwhile)
+                        p0 = time.monotonic()
+                        peer.out_xfer["paused"] = True
+                        while getattr(self, "xfer_paused", False) and peer.alive:
+                            await asyncio.sleep(0.3)
+                        peer.out_xfer.pop("paused", None)
+                        t0 += time.monotonic() - p0            # (the pause doesn't count in speed or limit)
+                        peer.out_xfer["t0"] += time.monotonic() - p0
                     chunk = f.read(CHUNK)
                     if not chunk:
                         break
                     await peer.send({"type": "file_chunk", "id": fid,
                                      "data": base64.b64encode(chunk).decode("ascii")})
                     peer.out_xfer["done"] += len(chunk)
+                    limit = getattr(self, "up_limit", 0)
+                    if limit:   # upload speed limit: wait until we're back under it
+                        el = time.monotonic() - t0
+                        ahead = peer.out_xfer["done"] / limit - el
+                        if ahead > 0:
+                            await asyncio.sleep(min(ahead, 2.0))
                     if TEST_CHUNK_DELAY:
                         await asyncio.sleep(TEST_CHUNK_DELAY)
             await peer.send({"type": "file_end", "id": fid})
@@ -1361,7 +1516,7 @@ class Bridge:
     def files_missing(self):
         """Some of ReaSync's files aren't installed (e.g. right after moving from 0.3): then the
         server's copy of the SAME version may fill them in."""
-        return any(not (install_dir() / n).is_file() for n in UPDATE_FILES)
+        return any(not (install_dir() / n).is_file() for n in platform_files())
 
     def refresh_stale_copies(self):
         """Other copies of ReaSync on this computer (the unzipped download in Downloads, Desktop,
@@ -1464,9 +1619,7 @@ class Bridge:
                     dst = folder / name
                     if dst.exists():
                         backup.joinpath(name).write_bytes(dst.read_bytes())
-                    tmp = folder / (name + ".new")
-                    tmp.write_bytes(data)
-                    os.replace(tmp, dst)
+                    replace_file(dst, data)
         except OSError as e:
             up["state"], up["error"] = "failed", f"couldn't write the files: {e}"
             self.write_status()
@@ -1640,15 +1793,26 @@ class Bridge:
         elif t == "file_offer":
             fid, size, digest = msg["id"], int(msg["size"]), str(msg.get("sha1", ""))
             problem = receive_problem(self.media_dir(), size, len(peer.incoming))
+            if not problem and getattr(self, "xfer_paused", False):
+                problem = "transfers are paused (it comes when you resume)"
             if problem:
                 log(f"not taking {str(msg.get('name', 'a file'))[:80]} from {peer.name}: {problem}")
                 await peer.send({"type": "file_reply", "id": fid, "want": False})
                 return
-            # checksums / folder search run on a worker thread so nobody else waits
-            local, have = await asyncio.get_running_loop().run_in_executor(
-                None, self.pick_local_name, msg.get("name", "file"), size, digest)
-            peer.recv_paths[msg["path"]] = str(local)
-            self.file_origin.setdefault(norm(str(local)), peer.pid)
+            if msg.get("proxy_of"):   # a proxy: it has its own folder, and REAPER plays it in the original's place
+                try:
+                    local = self.proxy_path(msg["proxy_of"])
+                except (ValueError, OSError):
+                    await peer.send({"type": "file_reply", "id": fid, "want": False})
+                    return
+                have = local.exists() and local.stat().st_size == size
+            else:
+                # checksums / folder search run on a worker thread so nobody else waits
+                local, have = await asyncio.get_running_loop().run_in_executor(
+                    None, self.pick_local_name, msg.get("name", "file"), size, digest)
+            if not msg.get("proxy_of"):   # (items keep the original's path; a proxy is never sent on)
+                peer.recv_paths[msg["path"]] = str(local)
+                self.file_origin.setdefault(norm(str(local)), peer.pid)
             if have:
                 await peer.send({"type": "file_reply", "id": fid, "want": False})
                 return
@@ -1981,23 +2145,89 @@ class Bridge:
                 self.upnp.unmap()
                 log("UPnP: port mapping removed")
 
+    # ---------- proxies (1.4.0+) ----------
+    def full_res(self) -> bool:
+        """Full-res for this project? (off: big audio arrives as the server's small proxies)"""
+        try:
+            d = json.loads((self.dir / "full_res.json").read_text(encoding="utf-8"))
+            return bool(d.get(str(getattr(self.args, "project", "")))) if isinstance(d, dict) else False
+        except (OSError, ValueError):
+            return False
+
+    async def set_full_res(self, on: bool):
+        f = self.dir / "full_res.json"
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+            if not isinstance(d, dict):
+                d = {}
+        except (OSError, ValueError):
+            d = {}
+        d[str(getattr(self.args, "project", ""))] = bool(on)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, f)
+        log("full-res on: downloading the original audio" if on else "full-res off: big files come as proxies")
+        self.need_seen.clear()   # (so REAPER's next request for the originals goes straight out)
+        for peer in list(self.peers.values()):
+            try:
+                await peer.send({"type": "prefs", "full_res": bool(on)})
+            except (ConnectionError, OSError):
+                pass
+
+    def proxy_path(self, original: str) -> Path:
+        name = Path(str(original).replace("\\", "/")).name
+        if not name or name.startswith(".") or "/" in name:
+            raise ValueError("bad proxy name")
+        d = self.media_dir() / "ReaSync Proxies"
+        d.mkdir(parents=True, exist_ok=True)
+        return d / (name + ".proxy.opus")
+
     # ---------- join ----------
+    async def open_server(self):
+        """Connect and read the challenge: encrypted if this server can (see tls_known), else plain.
+        Returns reader, writer, the challenge and the certificate binding ("" when plain)."""
+        host, port = self.args.address, self.args.port
+        use_tls = tls_known(host, port, self.dir)
+        for _ in range(2):
+            if use_tls:
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(
+                    host, port, limit=LINE_LIMIT, ssl=tls_client_context(), server_hostname="reasync"), 15)
+            else:
+                reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, limit=LINE_LIMIT), 10)
+            ch = await self.recv_raw(reader)
+            if ch.get("type") == "error":
+                raise ConnectionError(ch.get("error"))
+            if ch.get("type") != "challenge" or ch.get("proto") != PROTO:
+                raise ConnectionError("host speaks a different protocol version")
+            if not use_tls and ch.get("tls") and getattr(self.args, "project", None) is not None:
+                # the server can encrypt: from now on that's the only way this PC talks to it
+                tls_remember(host, port, self.dir)
+                log("the server supports encryption - reconnecting encrypted")
+                writer.close()
+                use_tls = True
+                continue
+            binding = tls_binding(writer.get_extra_info("ssl_object")) if use_tls else ""
+            if use_tls and not binding:
+                raise ConnectionError("the encrypted connection showed no certificate")
+            if use_tls and not getattr(self, "_said_tls", False):
+                self._said_tls = True
+                log("connected encrypted (TLS)")
+            return reader, writer, ch, binding
+        raise ConnectionError("couldn't set up the encrypted connection")
+
     async def run_join(self):
         while True:
+            while getattr(self, "left", None):   # ReaSync stopped in REAPER: stay out until it starts again
+                await asyncio.sleep(0.25)
             try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.args.address, self.args.port, limit=LINE_LIMIT), 10)
-                ch = await self.recv_raw(reader)
-                if ch.get("type") == "error":
-                    raise ConnectionError(ch.get("error"))
-                if ch.get("type") != "challenge" or ch.get("proto") != PROTO:
-                    raise ConnectionError("host speaks a different protocol version")
+                reader, writer, ch, binding = await self.open_server()
                 cnonce = secrets.token_hex(16)
                 await self.send_raw(writer, {"type": "hello", "proto": PROTO, "name": self.name,
-                                             "mac": self.mac(ch["nonce"]), "version": VERSION,
+                                             "mac": self.mac(bind_nonce(ch["nonce"], binding)), "version": VERSION,
                                              "build": self.build, "cnonce": cnonce,
                                              "project": getattr(self.args, "project", None),
-                                             "incomplete": self.files_missing()})
+                                             "incomplete": self.files_missing(),
+                                             "proxies": True, "full_res": self.full_res()})
                 wl = await self.recv_raw(reader)
                 if wl.get("type") != "welcome":
                     raise ConnectionError(wl.get("error", "rejected"))
@@ -2040,6 +2270,43 @@ class Bridge:
                     return
             await asyncio.sleep(3)
 
+    async def leave_session(self, op):
+        """ReaSync stopped in REAPER (its project was closed, the script ended, or REAPER is closing):
+        leave the server's session right away, so everyone sees us go. If ReaSync starts again (a new
+        run id in reasync_alive.json), rejoin_watch comes back in."""
+        if self.role != "join" or getattr(self, "left", None):
+            return
+        self.left = {"run": str(op.get("run") or ""), "t": time.time()}
+        log(f"ReaSync stopped in REAPER ({op.get('why') or 'stopped'}) - leaving the session")
+        for p in list(self.peers.values()):
+            try:
+                await asyncio.wait_for(p.send({"type": "bye"}), 3)
+            except (ConnectionError, OSError, asyncio.TimeoutError):
+                pass
+            try:
+                p.writer.close()
+            except OSError:
+                pass
+        self.write_status()
+
+    async def rejoin_watch(self):
+        """After a leave: rejoin as soon as ReaSync runs again in REAPER (a different run than the one
+        that stopped)."""
+        alive = self.dir / "reasync_alive.json"
+        while True:
+            await asyncio.sleep(0.3)
+            left = getattr(self, "left", None)
+            if not left:
+                continue
+            try:
+                a = json.loads(alive.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(a, dict) and a.get("run") and str(a["run"]) != left["run"] and float(a.get("t") or 0) > 0:
+                log("ReaSync is running in REAPER again - rejoining the session")
+                self.left = None
+                self.write_status()
+
     async def reaper_watch(self):
         """Leave the session when REAPER closes: once REAPER has been seen running, and it's then gone
         for REAPER_GONE_AFTER seconds, say goodbye to the server and stop. (Never before REAPER was seen,
@@ -2081,6 +2348,7 @@ class Bridge:
         asyncio.ensure_future(self.status_loop())
         asyncio.ensure_future(self.pump_outbox())
         asyncio.ensure_future(self.reaper_watch())
+        asyncio.ensure_future(self.rejoin_watch())
         asyncio.get_running_loop().run_in_executor(None, self.refresh_stale_copies)
         if self.role == "host":
             await self.run_host()

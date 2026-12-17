@@ -18,6 +18,8 @@ try { $info = Get-Content -Raw -LiteralPath (Join-Path $dest 'install.json') | C
 Get-CimInstance Win32_Process -Filter "Name like 'python%'" |
     Where-Object { $_.CommandLine -like '*reasync_*' } |
     ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Get-Process -Name ReaSync -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -like (Join-Path $dest '*') } | Stop-Process -Force
 
 # shortcuts and the Settings > Apps entry
 Remove-Item -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\ReaSync') -Recurse -Force

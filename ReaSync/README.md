@@ -63,11 +63,16 @@ For each project, in `/var/lib/reasync/projects/<n>/`:
 |---|---|
 | `state.json` | the project as it is now, which is the real copy |
 | `history.jsonl` | every change: who made it, when, what it was and which track |
-| `snapshots/` | the whole state every 10 minutes (a day's worth is kept) |
+| `snapshots/` | the whole state every 10 minutes (a day's worth is kept): the **restore points** |
 | `media/` | all the audio |
+| `proxies/` | small Opus copies of the big audio files (see *Proxies* below) |
 | `chat.jsonl` | the chat |
 
 It also keeps per-track revisions: a number for each track, plus who changed it last and when.
+
+**Proxies:** every uncompressed audio file over 50 MB (WAV, AIFF, FLAC...) gets a small copy, Opus at 128 kbps, about 20 times smaller. The server makes them with `ffmpeg` on the CPU at low priority, a few seconds per file, as files arrive (and for files already there when it starts). The installer installs ffmpeg. On a server that was installed before 1.4.0, run `sudo apt install ffmpeg` once and restart it (`sudo systemctl restart reasync`); without ffmpeg everyone simply gets the originals, as before. `--no-proxies` turns proxies off.
+
+Its encryption certificate is in `/var/lib/reasync/tls/`. It's made with `openssl` the first time the server starts (the installer installs openssl). Delete that folder and restart to make a new one.
 
 ---
 
@@ -79,26 +84,31 @@ Unzip ReaSync and run **`ReaSync Setup.bat`**, with REAPER closed. It finds REAP
 - an entry in **Settings → Apps**, so you can uninstall it from there. Uninstalling keeps your projects, and asks before removing your settings.
 - REAPER's *ReaSync* actions
 
-From then on, open ReaSync from the **Start menu** or the **desktop**. Updates still arrive through the server. Because the files live in Program Files, Windows asks for permission when you click **Update & restart**.
+From then on, open ReaSync from the **Start menu** or the **desktop**. Updates are announced by the server and downloaded from GitHub. Because the files live in Program Files, Windows asks for permission when you click **Update now** (or **Update & restart** in REAPER).
 
 If you already have an older ReaSync, the launcher offers to install it properly the next time you open it.
 
-In the launcher:
-- **Your name**: what others see. If it's taken in a project, you get "Name (2)".
-- **Your colour**: tracks and items you make take it.
-- **Server**: paste the **server code** once.
-- **Join with code…**: paste the project code, or the whole invite text you were sent. It picks out both codes, so the invite even sets the server for you.
-- **New project…**: give it a **title** (that's what everyone sees in their list). Then choose how it starts:
-  - **from a saved project file**: pick the `.rpp`, ideally one saved with *Copy all media into project directory*. Its whole folder, audio included, is copied into the new project's session folder.
-  - **completely blank**
+The ReaSync window has four tabs:
 
-  It's created and the invite is copied to your clipboard. Paste it to whoever you want in. When you press **Open**, your copy goes up to the server as the shared version.
-- **Open** (or double-click): starts everything and opens the project in REAPER, in its own tab if REAPER is already open. A brand-new project is saved into its session folder, so it opens straight away next time.
-- **Copy invite**, **Remove** (from your list only).
-- At the top right, **● N users online** on the server. The **Online** column shows each project's *people working on it now / everyone who has ever joined it* (e.g. *1/5 online*); click a project to see who's in it.
-- The settings are at the bottom of the window: server code, an address override if your server's IP changes, and where reaper.exe is. Press **Save settings**.
+**Projects**
+- At the top: **Your name** (what others see; if it's taken in a project you get "Name (2)") and **your colour** (tracks and items you make take it). On the right, how many people are **online** on your server.
+- The first time, it asks for the **server code**. Paste it once.
+- **Several servers:** each project belongs to one server, and the list is grouped by server (each with its own *N online*, or *can't reach it*). Join a project with an invite from another server and that server is added for you. You can also add one in **Settings**.
+- **Join with a code**: paste the project code, or the whole invite text you were sent. It picks out both codes, so the invite even sets the server for you.
+- **New project**: give it a **title** (that's what everyone sees in their list), pick the server if you have more than one, then start it **blank** or **from a saved project file** (pick the `.rpp`, ideally one saved with *Copy all media into project directory*; its whole folder, audio included, is copied into the new project's session folder). It's created and the invite is copied to your clipboard. Paste it to whoever you want in. When you press **Open**, your copy goes up to the server as the shared version.
+- Each project is a card: who's in it right now (*2 of 5 here now: Alice, Bob*), how much audio it has and how much of it you'd still have to download (*80 MB to start (proxies) · 1.9 GB in full-res*, or *1.2 GB to download (of 3.4 GB)* when nothing is big enough for proxies), when you last opened it, and **Open**, **Copy invite** and **More** (its code, **Restore points...** and **Remove from my list**). Most recently opened first.
+- **Restore points**: the server saves each project every 10 minutes while people work on it and keeps the last day. **More › Restore points...** lists them (time, tracks and items) and puts the project back to one, for everyone in it. The audio stays, and the version you replace is saved as a restore point first, so a restore can be undone the same way. A note in the chat says who restored it.
+- **Open** starts everything and opens the project in REAPER, in its own tab if REAPER is already open. A brand-new project is saved into its session folder, so it opens straight away next time.
+- While you're in a project, a green **LIVE in "Song"** bar shows it, with the delay to the server. If ReaSync is stopped in REAPER, the bar says you've left.
+- When there's an update, a yellow bar offers **Update now**.
 
-The bridge (the network part) runs in a minimised window. Closing it disconnects you.
+**Chat & progress**: the project's chat, file transfers and who's doing what (see *Chat* below). It opens by itself when you open a project, and is greyed out while no project is open in REAPER. At the top, **Sync**: **Push my project** (yours becomes everyone's version), **Pull the server's project** (replace your copy with the server's; both ask first) and **Pause sync** (your edits aren't sent until you press **Resume sync**, which turns amber while paused). **Full-res audio** (off by default, kept per project): with it off, big recordings arrive as the server's small **proxies**, so you can start working in minutes. They play in the original's place, and everyone else still sees the original file, so your edits are exactly the same. Turn it on to download the originals in the background (each take switches over as it arrives), and always before a final mix or a render: a render made on proxies is lossy. While takes play proxies, an amber line says how many. Your own recordings are never proxies. Under the progress, **Pause transfers** stops audio going up and down (edits still sync): an upload waits where it is, a download stops and starts again from the beginning when you press **Resume transfers**.
+
+**Log**: what the connection is doing, live (the bridge's log). You can also switch to *ReaSync in REAPER* or *Launcher*, **Copy** it to send to someone, or **Open logs folder**.
+
+**Settings**: your **servers** (rename them, set an address override if a server's IP changes, put one at the top to make it the default for new projects, add or remove one; removing a server only takes it and its projects off your list). **Test connection** checks a server step by step: the address, whether the port answers and how long a round trip takes, that it's really a ReaSync server, whether the connection is encrypted and whether your server code is right, saying in plain words what to fix if a step fails. **Upload speed limit** (Transfers) keeps big recordings from swamping your internet. Also where reaper.exe is, Discord (link, Rich Presence), **Check for updates**, and where your settings and logs are.
+
+The network part (the bridge) runs hidden; its messages are in the **Log** tab. (If the window can't start, the classic window still works: `reasync_launcher.py --tk`.)
 
 **One project at a time.** While ReaSync runs, REAPER has just the session open:
 - Opening a project from the launcher replaces what's open, and REAPER asks to save it first if it has changes.
@@ -111,17 +121,16 @@ To work on another project, open it from the launcher; ReaSync switches over.
 
 ## 3. In REAPER
 
-ReaSync opens **three windows**, all **docked by default** at the bottom next to the Mixer. Drag their tabs anywhere you like; each one remembers where you put it.
+ReaSync opens **two windows** in REAPER, both **docked by default** at the bottom next to the Mixer. Drag their tabs anywhere you like; each one remembers where you put it.
 
 | Window | What's in it |
 |---|---|
-| **ReaSync** (the main one) | The red **LIVE** banner, connection, Transport sync, Mixing mode, **Push my mix to the group mix**, Push/Pull, Pause, Copy invite, folders, your name and colour, updates. It never scrolls: the buttons spread into columns when it's wide, and everything shrinks to fit when it's short (**A-**/**A+** set the size you'd like). |
-| **ReaSync chat** (Chat & progress) | Every file transfer with progress, who's recording, People (with **Copy mix** next to each person), recent actions on the left; the **chat** on the right. When it's a hidden tab and a message comes in, **its tab flashes** (*● 2 NEW - ReaSync chat*) until you look at it. |
+| **ReaSync** (the main one) | The red **LIVE** banner, the sync state, and the buttons in six small groups: **Mix** (Group listen mode, Mixing mode, **Push my mix to the group mix**), **Audio** (**Full-res audio**, as in the launcher), **Colours**, **Recording** (Record here, Save project here), **Folders** and **Windows** (Rehearsal, Dock). A green button means that setting is ON. Updates show here too. The connection shows only when something's wrong, and an amber line says when sync is paused, and when takes are playing proxies (*a render would use them*: turn on Full-res audio before rendering). Your name, colour, invites, the chat and the sync buttons (Push, Pull, Pause) are in the launcher. It never scrolls: the buttons spread into columns when it's wide, and everything shrinks to fit when it's short (**A-**/**A+** set the size you'd like). |
 | **ReaSync rehearsal** | A Rehearsal switch for every track, record-armed tracks first. It scrolls, and spreads into columns when it's wide. |
 
-Closed one by accident? The **Chat & progress** and **Rehearsal** buttons in the main window bring it back. REAPER's timeline and transport also turn red while you're live, so you can always tell a live session from working alone.
+Closed the Rehearsal window by accident? The **Rehearsal** button in the main window brings it back. **Chat & progress** is a tab in the launcher (see below). REAPER's timeline and transport also turn red while you're live, so you can always tell a live session from working alone.
 
-**Closing REAPER ends your session.** About 15 seconds after REAPER closes (or crashes), ReaSync leaves the project, and the others see you go offline. Your work is already on the server. To continue, open the project from the launcher again.
+**Closing the project ends your session, right away.** Close the project, stop the ReaSync script, or close REAPER, and you leave the session at once: the others see you go offline. If REAPER crashes, it takes about 4 seconds. Your work is already on the server. Start ReaSync again in REAPER (or open the project from the launcher) and you're back in.
 
 ### What syncs
 
@@ -135,21 +144,21 @@ Closed one by accident? The **Chat & progress** and **Rehearsal** buttons in the
 | **REAPER's own plug-ins** (see below) | | |
 
 ### Colours and who made what
-Every person has a colour (pick it in the launcher, or with **My colour…** in the ReaSync window). New tracks and items you make get your colour automatically on everyone's screen, and everyone can see they're yours. Change your colour later and your tracks and items follow it, except any you recoloured by hand. You can turn this off with **Colour my new stuff: off**.
+Every person has a colour (pick it at the top of the launcher). New tracks and items you make get your colour automatically on everyone's screen, and everyone can see they're yours. Change your colour later and your tracks and items follow it, except any you recoloured by hand. You can turn this off with **Colour my new stuff: off**.
 
 Colours stick to whoever made the thing. Only something brand new that has no colour yet takes yours. Split, cut and paste, or copy someone's item and it stays theirs, in their colour. Paste something that already has a colour and it keeps that colour. **Colour my uncoloured stuff** gives your colour to your tracks and items that have none yet (made with colouring off, say).
 
 ### Chat
-The chat is at the bottom of the ReaSync window. Click the box, type and press Enter. New messages show in the red banner ("2 new messages"). The server keeps the chat, so people who join later see what was said.
+The chat is the launcher's **Chat & progress** tab. On the right, the messages: type at the bottom and press Enter. On the left: every file transfer with its progress, who's recording, the people in the project (what each is doing, whether they're in sync, with **Copy mix** next to each), and recent actions. A new message makes the tab say *Chat & progress (2)*, flashes the launcher in the taskbar if you're in another window, and shows in REAPER's red banner (*2 new messages*). Looking at the tab marks them read. It works while ReaSync is running in REAPER. The server keeps the chat, so people who join later see what was said.
 
 ### Mixing mode: a mix of its own
 - **Off** (the default): everyone has their own faders, pans, mutes and solos. Solo your part without bothering anyone.
 - **On**: everyone hears **the shared mix**, and anyone can change it. The server keeps it, so next time Mixing mode is switched on, the shared mix comes back as it was. The very first time, it starts from the mix of whoever switches it on.
 - **Off again**: everyone gets **their own mix back**, exactly as they left it.
 - **Push my mix to the group mix** (main window): your own mix becomes the group mix. In Mixing mode, "your own mix" means the one you had before switching it on. It asks first. If Mixing mode is on, everyone hears it at once; otherwise they hear it next time it's on.
-- **Copy mix** (next to a person in the Chat & progress window): their own faders, pans, mutes and solos replace yours. It asks first, it's one undo step, and it only changes your mix. In Mixing mode it becomes the mix you get back when Mixing mode is switched off.
+- **Copy mix** (next to a person in the launcher's Chat & progress tab; REAPER asks you to confirm): their own faders, pans, mutes and solos replace yours. It asks first, it's one undo step, and it only changes your mix. In Mixing mode it becomes the mix you get back when Mixing mode is switched off.
 
-Transport sync (play/stop) and the shared loop come on with Mixing mode.
+Group listen mode (everyone plays and stops together) and the shared loop come on with Mixing mode.
 
 ### Plug-ins (REAPER's own, for now)
 REAPER's own plug-ins (ReaEQ, ReaComp, ReaDelay, ReaVerbate, ReaGate, ReaXcomp, ReaPitch, ReaSynth and the rest of the Cockos ones) and the JS effects that come with REAPER are synced. That covers adding, removing, reordering, bypassing and every knob. Other plug-ins (FabFilter, Waves, …) stay on your computer and are never sent or removed. If someone uses a JS effect you don't have, ReaSync notes it in the log. It never removes that effect for everyone else just because you don't have it.
@@ -200,7 +209,7 @@ Files that go missing are requested again automatically. A track waiting for a f
 ### The project channel
 The ReaSync server can run a Discord bot. Each project gets its own thread in a channel you pick. A **Forum** channel works best, where each project is a post; in a normal text channel they're threads. The thread's first message shows the title, a **LIVE** badge when someone's in it, who's there (recording, playing or just in it), tracks and items, the last change, and a **Request to join** button. Codes never appear in the channel.
 
-- **Request to join:** inside the project's thread, the bot pings the project's people (everyone who has linked their Discord) with **Approve** and **Deny**. People with *Manage Server* can answer too, which matters when nobody in the project has linked. If it's approved, the requester is pinged with a **Get my invite** button. Only they can see what it shows: the project code and server code, ready to paste into the launcher's **Join with code...**.
+- **Request to join:** inside the project's thread, the bot pings the project's people (everyone who has linked their Discord) with **Approve** and **Deny**. People with *Manage Server* can answer too, which matters when nobody in the project has linked. If it's approved, the requester is pinged with a **Get my invite** button. Only they can see what it shows: the project code and server code, ready to paste into the launcher's **Join with a code**.
 - **`/link`** gives you a code. Type it into the launcher's **Link Discord...** and the bot knows which Discord account goes with which ReaSync name. That's who gets pinged, and who may approve.
 - **`/projects`** lists the projects (only you see the answer). **`/unlink`** undoes `/link`.
 - To keep a project off the channel, use **hide from Discord** next to it on the dashboard.
@@ -215,7 +224,7 @@ The bot gives your Discord application and itself the ReaSync logo, if they have
 The bot token is kept on the server only (`/var/lib/reasync/discord.json`, readable by ReaSync alone). The server needs to be able to reach discord.com; nothing has to be port-forwarded for this.
 
 ### Rich Presence
-While you're in a project, your Discord shows *Playing ReaSync · In Hound Dog · Recording (2 of 5)*, with how long you've been in it. Discord has to be running on the same computer. In the launcher you can turn it off, or hide the project's name (*In a session*). Next to those switches, the launcher says what Rich Presence is doing (showing, switched off, Discord isn't running, or an error). It only works once the server has the Discord bot set up, because it uses that application.
+While you're in a project, your Discord shows *Playing ReaSync · In Hound Dog · Recording (2 of 5)*, with how long you've been in it. Discord has to be running on the same computer. In the launcher's **Settings** you can turn it off, or hide the project's name (*In a session*). Next to those switches, the launcher says what Rich Presence is doing (showing, switched off, Discord isn't running, or an error). It only works once the server has the Discord bot set up, because it uses that application.
 
 ## 4. Security
 
@@ -225,7 +234,7 @@ While you're in a project, your Discord shows *Playing ReaSync · In Hound Dog �
 - Updates are only accepted from a server that proves it knows your server code (or project code), and the list of files is signed for your connection, so nobody on the network in between can swap in other files. They're never older than what you have, they only contain ReaSync's own files, and you approve each one.
 - Only files inside the session folder are ever sent or received. A single file can be at most 16 GB, and nothing is received when it would leave less than 2 GB free on the disk.
 - The dashboard needs a password and is opened to your home network only.
-- **Not encrypted:** edits, chat and audio travel unencrypted between your PC and the server. Codes are never sent (only proofs of them), but someone who can watch your network traffic could see or change what's in a session. If that matters to you, run the server on a VPN such as Tailscale or WireGuard.
+- **Encrypted (1.4.0+):** edits, chat, audio and updates travel over TLS between your PC and the server. The server makes its own certificate, so there's nothing to set up or buy. It isn't checked against a certificate authority. Instead, every code you prove is tied to the certificate your PC saw, so someone in the middle with their own certificate can't log in with your proof and gets nothing. Once your PC has seen that a server encrypts, it only ever talks to that server encrypted. Older clients still connect unencrypted until they update. **Test connection** in Settings says whether your connection is encrypted.
 
 ---
 
@@ -258,13 +267,14 @@ Your friends' 0.3 still connects to your PC on port 9339. To move everyone over 
 
 ## Logs and crash reports
 Everything is logged daily, and logs are kept for 14 days.
-- **Your PC** (`<REAPER resource path>\ReaSync\logs\`): `reasync-*.log` for the REAPER side and `bridge-*.log` for the network side.
+- **Your PC** (`<REAPER resource path>\ReaSync\logs\`): `reasync-*.log` for the REAPER side, `bridge-*.log` for the network side and `launcher-*.log`. The launcher's **Log** tab shows all three.
 - **The server** (`/var/lib/reasync/logs/`): its own log, also available through `sudo reasync log`.
 
 Errors don't stop ReaSync. They're logged with full details and reported to the server log, and everyone in the project sees *"Bob hit an error…"*.
 
 ## Troubleshooting
 - **"The server doesn't know this project code"**: the code was mistyped, or the project was made on a different server. Check the server code in the launcher.
+- **Can't connect**: press **Test connection** for that server in the launcher's Settings: it says which step fails and what to do.
 - **Can't connect from outside**: check that TCP 9340 is forwarded to the Ubuntu box. Inside your home network, the server's LAN IP works: put it in the launcher's *Address override* setting.
 - **Your public IP changed**: everyone can keep their codes. Put your DDNS name or new IP in the launcher's *Address override* setting, or reinstall the server with `--advertise` and hand out the new server code.
 - **"Bridge not running"** in REAPER: open the project from the launcher, which starts the bridge.

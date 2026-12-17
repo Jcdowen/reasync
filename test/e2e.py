@@ -39,6 +39,11 @@ class Reaper:
         self.panels = {}
         self.run(f'dofile("{self.script}")')
         self.launch_panels()
+        self.auto_panels = set(self.panels)   # what ReaSync opened by itself
+        # Chat & progress lives in the launcher now; its REAPER window still works and is the easiest way
+        # to drive the chat here, so open it by hand
+        self.run('REASYNC_TEST.open_panel("chat")')
+        self.launch_panels()
     def launch_panels(self):
         # ReaSync runs its two other windows as separate scripts: start the ones it asked for
         paths = self.run("local o = table.concat(M.launch, '|'); M.launch = {}; return o") or ""
@@ -151,7 +156,7 @@ try:
     same("1. people joining receive the server's copy of the project")
     check("SV2. their window names the project and the server", all('project "Song"' in r.screen() for r in everyone),
           [r.screen()[:200] for r in everyone])
-    check("TS1. transport sync is OFF by default", all("Transport sync: OFF" in r.screen() for r in everyone))
+    check("TS1. group listen mode is OFF by default", all("Group listen mode: OFF" in r.screen() for r in everyone))
     check("LOG1. ReaSync writes a daily log (startup + connection)",
           all("started" in open(f"{ROOT}/{r.name}/ReaSync/logs/reasync-{time.strftime('%Y-%m-%d')}.log").read()
               and "connected (" in open(f"{ROOT}/{r.name}/ReaSync/logs/reasync-{time.strftime('%Y-%m-%d')}.log").read() for r in everyone))
@@ -200,7 +205,7 @@ try:
     check("3b. mixing mode ON shares Alice's mix", all("T[Gtr vol=0.50" in r.summary() for r in everyone),
           [r.summary() for r in everyone])
     check("3c. mixing mode is on for everyone", all(r.run("return tostring(REASYNC_TEST.state().mixmode)") == "true" for r in everyone))
-    check("TS2. turning mixing mode on turns transport sync on for everyone", all("Transport sync: ON" in r.screen() for r in everyone),
+    check("TS2. turning mixing mode on turns group listen mode on for everyone", all("Group listen mode: ON" in r.screen() for r in everyone),
           [r.screen()[:400] for r in everyone])
     C.run('M.track("Bass").mute = 1; M.P.cc = M.P.cc + 1')
     ticks(1.5)
@@ -210,7 +215,7 @@ try:
     ticks(1.0)
     A.run('M.track("Gtr").vol = 0.25; M.P.cc = M.P.cc + 1')
     ticks(1.5)
-    check("TS3. ...and turning it off turns transport sync off again", all("Transport sync: OFF" in r.screen() for r in everyone))
+    check("TS3. ...and turning it off turns group listen mode off again", all("Group listen mode: OFF" in r.screen() for r in everyone))
     check("3e. mixing mode OFF again: everyone has their own mix back (Carol's Gtr at her 1.00, Bass unmuted)",
           "T[Gtr vol=1.00" in C.summary() and "T[Bass vol=1.00 mute=0" in C.summary() and "T[Gtr vol=0.25" in A.summary()
           and "T[Gtr vol=1.00" in B.summary(), [r.summary()[:160] for r in everyone])
@@ -539,8 +544,8 @@ try:
     fh0.close(); sk0.close()
 
     # ---- the three windows: main (controls), Chat & progress, Rehearsal ----
-    check("PN0. ReaSync opens its Chat & progress and Rehearsal windows, all three docked by default",
-          set(B.panels) == {"chat", "reh"} and B.run("return tostring(M.dockv)") == "1"
+    check("PN0. ReaSync opens its Rehearsal window by itself (chat is in the launcher), all docked by default",
+          B.auto_panels == {"reh"} and set(B.panels) == {"chat", "reh"} and B.run("return tostring(M.dockv)") == "1"
           and all(B.panel(k).run("return tostring(M.dockv)") == "1" for k in ("chat", "reh")),
           (list(B.panels), B.run("return tostring(M.dockv)")))
     check("PN1. the chat is in the Chat & progress window", "hello everyone" in B.panel("chat").run("return table.concat(M.screen, ' || ')"))
@@ -555,7 +560,7 @@ try:
     titles = CC.run("return table.concat(M.titles, '|')") or ""
     check("PN2. a new message makes the hidden chat tab flash (its title blinks)", "1 NEW - ReaSync chat" in titles
           and "|ReaSync chat|" in "|" + titles + "|", titles)
-    check("PN2. ...and the main window's banner says so", "1 new message" in C.screen().split(" || ")[0], C.screen()[:120])
+    check("PN2. ...and the main window's banner says so (and where the chat is)", "1 new message (chat is in the launcher)" in C.screen().split(" || ")[0], C.screen()[:120])
     CC.run("M.winflags = 7")   # she clicks the tab: visible and focused
     ticks(2)
     check("PN3. once she's looking at it, it's marked read (and stops flashing)", C.run("return tostring(REASYNC_TEST.chat().unread)") == "0"
@@ -575,7 +580,7 @@ try:
     ticks(3.5)   # (its "I'm open" mark goes stale)
     B.run('REASYNC_TEST.open_panel("chat")')
     ticks(1)
-    check("PN5. a closed window comes back with the 'Chat & progress' button", "hello everyone" in B.panel("chat").run("return table.concat(M.screen, ' || ')"))
+    check("PN5. a closed window comes back when it's opened again", "hello everyone" in B.panel("chat").run("return table.concat(M.screen, ' || ')"))
     for r in everyone: r.run("REASYNC_TEST.set_transport(true)")   # switched on by hand
     A.run('M.P.cursor = 2; M.P.play = 1')
     ticks(1.0)
@@ -661,8 +666,8 @@ try:
     check("L2. closing ReaSync restores the original theme colours", C.run("return tostring(M.theme.col_tl_bg)") == "111")
     C.run('dofile("' + APP + '/ReaSync.lua")')
     check("F2. starting ReaSync again doesn't ask again", C.run("return tostring(M.picks)") == "1")
-    check("TS4. a freshly started ReaSync begins with transport sync off", "false" == C.run("return tostring(REASYNC_TEST.state().ui.sync_transport)"))
-    C.run("REASYNC_TEST.set_transport(true)")   # the later steps use transport sync (switched on by hand)
+    check("TS4. a freshly started ReaSync begins with group listen mode off", "false" == C.run("return tostring(REASYNC_TEST.state().ui.sync_transport)"))
+    C.run("REASYNC_TEST.set_transport(true)")   # the later steps use group listen mode (switched on by hand)
     ticks(4)
     croot = os.path.dirname(C.run("return REASYNC_TEST.state().media_dir"))
     check("F2. ...and while it re-learns the session name, nothing gets copied into Unsorted",
@@ -761,7 +766,7 @@ try:
                      'if fx < 0 or not (tr.fx[fx + 1].tcp) then bad[#bad + 1] = tr.name end end return table.concat(bad, ",")') or ""
     check("X0. while playing, tracks without SWS wait (no plug-in reload mid-playback) and say so",
           tcp_ok(A) != "" and "appear when playback stops" in A.screen(), (tcp_ok(A), A.screen()[:300]))
-    A.run("M.P.play = 0")   # Alice stops; transport sync stops everyone
+    A.run("M.P.play = 0")   # Alice stops; group listen mode stops everyone
     ticks(4)
     check("X1. in a group session every track gets the ReaSync switch in its track panel",
           all(tcp_ok(r) == "" for r in everyone), [(r.name, tcp_ok(r)) for r in everyone])

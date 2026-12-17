@@ -19,7 +19,7 @@
 local r = reaper
 local K = {}   -- constants
 local open_panel
-local VERSION = "1.3.6"   -- must match reasync_bridge.py
+local VERSION = "1.4.0"   -- must match reasync_bridge.py
 
 ---------------------------------------------------------------------------
 -- Paths (must match the bridge's --dir; default is <REAPER resource>/ReaSync)
@@ -496,6 +496,7 @@ local full_confirmed = false
 local full_requests = {}    -- peer id (or "*") -> true: send them our project
 local startup_checked = false
 local out_seq = 0
+K.RUN = string.format("%.0f-%d", r.time_precise() * 1000, math.random(1, 1000000000))   -- this run of ReaSync
 local last_playing, last_cursor = false, 0
 local local_rec, rec_sent_at = false, 0
 local deferred = {}         -- remote messages held back while we record
@@ -718,7 +719,8 @@ local function snap_items()
         rec.kind = "audio"
         rec.soffs = rnd(r.GetMediaItemTakeInfo_Value(take, "D_STARTOFFS"))
         rec.rate = rnd(r.GetMediaItemTakeInfo_Value(take, "D_PLAYRATE"))
-        local p = source_path(take)
+        local p = K.proxy_of(it)
+        if p == "" then p = source_path(take) end
         if p == "" then
           local _, pend = r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", "", false)
           p = pend
@@ -828,8 +830,8 @@ local function set_mixmode(on)
   if mixmode and not was then personal_mix(true)
   elseif was and not mixmode then personal_mix(false); rlog("mixing mode off: my own mix is back") end
   if last and last.loop then last.loop = snap_loop(); last.loop_s = json.encode(last.loop) end
-  ui.sync_transport = mixmode   -- transport sync follows mixing mode (can still be flipped by hand)
-  rlog("mixing mode %s (transport sync %s)", mixmode and "ON" or "OFF", mixmode and "ON" or "OFF")
+  ui.sync_transport = mixmode   -- group listen mode (shared play/stop) follows mixing mode (can still be flipped by hand)
+  rlog("mixing mode %s (group listen mode %s)", mixmode and "ON" or "OFF", mixmode and "ON" or "OFF")
   if last then
     last.tracks = snap_tracks(); last.tracks_s = encmap(last.tracks)
   end
@@ -1067,6 +1069,24 @@ local function send_ops(ops, to)
   ui.sent = ui.sent + #ops
 end
 
+-- ReaSync stopped (project closed, script ended, REAPER closing): the bridge leaves the session at once.
+-- If ReaSync starts again (a new K.RUN in reasync_alive.json), the bridge rejoins by itself.
+function K.leave(why)
+  out_seq = out_seq + 1
+  write_atomic(string.format("%s/%012d.json", OUTBOX, out_seq),
+               json.encode({ ops = json.array({ { op = "_leave", run = K.RUN, why = tostring(why or "") } }) }))
+end
+
+-- Full-res on/off for this project: the bridge keeps it (and tells the server what to send)
+function K.set_full_res(on)
+  out_seq = out_seq + 1
+  write_atomic(string.format("%s/%012d.json", OUTBOX, out_seq),
+               json.encode({ ops = json.array({ { op = "_full_res", on = on and true or false } }) }))
+  if st then st.full_res = on and true or false end
+  ui.msg = on and "Full-res: downloading the original audio..." or "Back to proxies for big files"
+  rlog("full-res %s", on and "on" or "off")
+end
+
 local function list_sorted(map, key)
   local l = json.array({})
   for _, v in pairs(map) do l[#l + 1] = v end
@@ -1173,6 +1193,31 @@ local function find_media(path)
   return search(MEDIA_ROOT, 0) or search(MEDIA, 0)
 end
 
+-- Proxies (1.4.0+): the server makes a small Opus copy of every big audio file. Unless Full-res is on,
+-- that's what arrives (into "ReaSync Proxies/<file>.proxy.opus"), and the item plays it while it keeps
+-- saying the original's path (P_EXT:reasync_proxy), so nobody else ever sees a proxy.
+K.PROXY_DIR = "ReaSync Proxies"
+function K.proxy_file(path)
+  local bn = basename(path)
+  if not media_dir or bn == "" then return nil end
+  local f = media_dir .. "/" .. K.PROXY_DIR .. "/" .. bn .. ".proxy.opus"
+  if r.file_exists(f) then return f end
+  return nil
+end
+function K.full_res() return (st and st.full_res) and true or false end
+function K.proxy_of(it)   -- the original this item stands in for ("" when it plays its own file)
+  local _, o = r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_proxy", "", false)
+  return o or ""
+end
+function K.set_source(take, path)
+  local src = r.PCM_Source_CreateFromFile(path)
+  if not src then return false end
+  local old = r.GetMediaItemTake_Source(take)
+  r.SetMediaItemTake_Source(take, src)
+  if old then r.PCM_Source_Destroy(old) end
+  return true
+end
+
 local function apply_item(rec, ctx)
   ctx.touched.items[rec.guid] = true
   local tr = ctx.tm[rec.track]
@@ -1210,7 +1255,8 @@ local function apply_item(rec, ctx)
   if take then
     r.GetSetMediaItemTakeInfo_String(take, "P_NAME", rec.name or "", true)
     if rec.kind == "audio" then
-      local curp = source_path(take)
+      local curp = K.proxy_of(it)
+      if curp == "" then curp = source_path(take) end
       if rec.path and rec.path ~= "" and basename(curp) ~= basename(rec.path) then
         local lp = find_media(rec.path)
         if lp then lp = into_session(lp) or lp end
@@ -1223,10 +1269,20 @@ local function apply_item(rec, ctx)
             ctx.peaks = true
           end
           r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", "", true)
+          r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_proxy", "", true)
           ui.missing[basename(rec.path)] = nil
         else
-          r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", rec.path, true)
-          ui.missing[basename(rec.path)] = true
+          local px = not K.full_res() and K.proxy_file(rec.path)
+          if px and K.set_source(take, px) then
+            ctx.peaks = true
+            r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_proxy", rec.path, true)
+            r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", "", true)
+            ui.missing[basename(rec.path)] = nil
+          else
+            r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_proxy", "", true)
+            r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", rec.path, true)
+            ui.missing[basename(rec.path)] = true
+          end
         end
       end
       r.SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", rec.soffs or 0)
@@ -2015,6 +2071,7 @@ end
 function K.stop(reason)
   rlog("STOPPED: %s", reason)
   ui.stopped = reason
+  K.leave(reason)   -- before the message box, which waits for a click
   r.ShowMessageBox(reason, "ReaSync", 0)
 end
 
@@ -2365,7 +2422,7 @@ end
 function K.retry_missing_media(now)
   if now < timers.next_media_check then return end
   timers.next_media_check = now + 1.5
-  local missing, attached = {}, 0
+  local missing, attached, proxies = {}, 0, 0
   waiting_tracks = {}
   for i = 0, r.CountMediaItems(0) - 1 do
     local it = r.GetMediaItem(0, i)
@@ -2375,19 +2432,39 @@ function K.retry_missing_media(now)
       if want ~= "" then
         local lp = find_media(want)
         if lp then lp = into_session(lp) or lp end
-        if lp then
+        local px = not lp and not K.full_res() and K.proxy_file(want)
+        if lp or px then
           if attached == 0 then r.PreventUIRefresh(1) end
-          local src = r.PCM_Source_CreateFromFile(lp)
+          local src = r.PCM_Source_CreateFromFile(lp or px)
           if src then r.SetMediaItemTake_Source(take, src) end
           r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", "", true)
+          r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_proxy", px and want or "", true)
           attached = attached + 1
         else
           missing[basename(want)] = true
           waiting_tracks[r.GetTrackGUID(r.GetMediaItem_Track(it))] = true
         end
       end
+    elseif take and not r.TakeIsMIDI(take) then
+      -- playing a proxy: swap in the original once it's here; with Full-res on, ask for it
+      local orig = K.proxy_of(it)
+      if orig ~= "" then
+        local lp = find_media(orig)
+        if lp then lp = into_session(lp) or lp end
+        if lp then
+          if attached == 0 then r.PreventUIRefresh(1) end
+          if K.set_source(take, lp) then
+            r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_proxy", "", true)
+            attached = attached + 1
+          end
+        else
+          proxies = proxies + 1
+          if K.full_res() then missing[basename(orig)] = true end
+        end
+      end
     end
   end
+  ui.proxies = proxies
   if attached > 0 then
     r.PreventUIRefresh(-1)
     r.Main_OnCommand(40047, 0)
@@ -2410,7 +2487,7 @@ local function sync_step(now)
   if now >= timers.next_status then timers.next_status = now + 0.5; read_status(); K.log_status_change(); set_live_tint(online() and true or false) end
   if now >= (ui.next_alive or 0) then  -- lets the launcher see that ReaSync is running
     ui.next_alive = now + 2
-    write_atomic(BASE .. "/reasync_alive.json", json.encode({ t = os.time(), seq = launch and launch.seq or 0 }))
+    write_atomic(BASE .. "/reasync_alive.json", json.encode({ t = os.time(), seq = launch and launch.seq or 0, run = K.RUN }))
   end
 
   if not K.one_project() then return end   -- only ReaSync's project, nothing else, is ever synced
@@ -2604,7 +2681,8 @@ end
 function K.publish_ui()
   local now = r.time_precise()
   local s = { live = online() and true or false, project = st and st.project_name or session_name, zoom = ui_zoom,
-              others = 0, unread = chat.unread, progress = json.array({}), recording = json.array({}),
+              others = 0, unread = chat.unread, paused = ui.paused and true or false, msg = ui.msg,
+              full_res = K.full_res(), proxies = ui.proxies or 0, progress = json.array({}), recording = json.array({}),
               people = json.array({}), feed = json.array({}), chat = json.array({}), tracks = json.array({}),
               tcp_note = tcp_note }
   local names = {}
@@ -2717,6 +2795,20 @@ function K.panel_commands()
     if ok and type(c) == "table" then
       if c.cmd == "chat" and type(c.text) == "string" then chat_send(c.text)
       elseif c.cmd == "chat_read" then chat.unread = 0
+      elseif c.cmd == "full_res" then K.set_full_res(c.on)
+      -- the launcher's sync buttons (it asks the user first for Push and Pull)
+      elseif c.cmd == "push_full" then
+        if online() then send_full("*"); ui.msg = "Sending your project to the server..." else ui.msg = "Not connected" end
+      elseif c.cmd == "pull_full" then
+        if online() then full_confirmed = true; send_ops({ { op = "request_full" } }); ui.msg = "Requested the server's project"
+        else ui.msg = "Not connected" end
+      elseif c.cmd == "pause" then
+        local want = c.on and true or false
+        if ui.paused ~= want then
+          ui.paused = want
+          reset_baseline()
+          ui.msg = want and "Paused - local edits are not sent" or "Resumed - use Push/Pull in the launcher to catch up"
+        end
       elseif c.cmd == "copy_mix" and type(c.user) == "string" then
         if not online() then ui.msg = "Not connected"
         elseif r.ShowMessageBox("Replace your own mix with " .. c.user .. "'s?\n\n(Only your faders, pans, mutes and solos;" ..
@@ -2768,7 +2860,7 @@ local function draw()
       for _ in pairs(people) do n = n + 1 end
       label = string.format("\xE2\x97\x8F LIVE  -  %s  -  %d other%s here", st.project_name or session_name or "project",
                             n, n == 1 and "" or "s")
-      if chat.unread > 0 then label = label .. string.format("  -  %d new message%s", chat.unread, chat.unread == 1 and "" or "s") end
+      if chat.unread > 0 then label = label .. string.format("  -  %d new message%s (chat is in the launcher)", chat.unread, chat.unread == 1 and "" or "s") end
     else
       local n = (st.role == "host") and (st.peers or 1) or 1
       label = string.format("\xE2\x97\x8F LIVE SESSION  -  %s  -  %d other%s", st.role == "host" and "hosting" or "joined",
@@ -2890,8 +2982,14 @@ local function draw()
       y = y + P(32)
     end
   end
-  line(K.status_text())
-  line(string.format("Sent %d ops  |  Received %d ops", ui.sent, ui.recv), 0.6, 0.6, 0.65)
+  -- the connection: only when something's wrong (the LIVE banner and the launcher show the rest)
+  if not (st and st.connected) or (os.time() - (st.t or 0)) > 5 then line(K.status_text()) end
+  local ops = string.format("%d sent  \xC2\xB7  %d received", ui.sent, ui.recv)
+  if ui.paused then line("Sync is paused - your edits aren't sent. Resume it in the launcher.", 0.95, 0.75, 0.35) end
+  if (ui.proxies or 0) > 0 and not K.full_res() then
+    line(string.format("%d take(s) play low-res proxies - a render would use them. Turn on Full-res audio before rendering.",
+                       ui.proxies), 0.95, 0.75, 0.35)
+  end
   local nmiss = 0
   for _ in pairs(ui.missing) do nmiss = nmiss + 1 end
   if nmiss > 0 then line(string.format("Missing media: %d file(s) - requesting them automatically...", nmiss), 0.95, 0.6, 0.4) end
@@ -2899,8 +2997,18 @@ local function draw()
   if online() then
     local nx = #(st.transfers or {})
     local sm = ui.sync_summary or ""
-    if nx > 0 then line(string.format("\xE2\x86\xBB %d file transfer(s) - see Chat & progress", nx), 0.75, 0.85, 1)
-    elseif sm ~= "" then line(sm, sm:find("^Syncing") and 0.95 or 0.45, sm:find("^Syncing") and 0.75 or 0.9, sm:find("^Syncing") and 0.35 or 0.55) end
+    local busy = sm:find("^Syncing")
+    if nx > 0 then sm = string.format("\xE2\x86\xBB %d file transfer(s) - see Chat & progress", nx) end
+    if sm ~= "" then   -- the sync state, with the edit counts after it in small grey
+      if nx > 0 then gfx.set(0.75, 0.85, 1) elseif busy then gfx.set(0.95, 0.75, 0.35) else gfx.set(0.45, 0.9, 0.55) end
+      gfx.x, gfx.y = P(14), y; gfx.drawstr(sm)
+      gfx.setfont(2); gfx.set(0.5, 0.5, 0.55); gfx.y = y + P(2); gfx.drawstr("      " .. ops); gfx.setfont(1)
+      y = y + gfx.texth + P(6)
+    else
+      line(ops, 0.5, 0.5, 0.55)
+    end
+  else
+    line(ops, 0.5, 0.5, 0.55)
   end
   for who, rr in pairs(remote_rec) do
     local secs = math.floor(now - rr.start)
@@ -2918,29 +3026,12 @@ local function draw()
   end
   if ui.msg ~= "" then line(ui.msg, 0.75, 0.75, 0.8) end
 
-  -- me
-  do
-    local c = me.parse(me.hex()) or { 128, 128, 128 }
-    gfx.set(c[1] / 255, c[2] / 255, c[3] / 255); gfx.rect(P(14), y + P(2), P(12), gfx.texth - P(2), 1)
-    gfx.set(0.9, 0.9, 0.92); gfx.x, gfx.y = P(32), y
-    gfx.drawstr("You: " .. (me.name or "(connecting...)"))
-    gfx.setfont(2); gfx.set(0.55, 0.55, 0.6)
-    gfx.drawstr("      Session folder: " .. (media_dir or MEDIA_ROOT))
-    gfx.setfont(1)
-    y = y + gfx.texth + P(8)
-  end
-
-  -- the buttons: a grid that uses the window's width (more columns when it's wide)
-  local invite = st and (st.project_code or (st.role == "host" and st.code))
-  if invite and st.project_code then
-    -- the whole invite: paste it into the launcher's "Join with code" (it picks out both codes)
-    invite = string.format('Join my ReaSync project "%s" - project code: %s', st.project_name or "?", st.project_code)
-    if st.server_code then invite = invite .. "  (server code, if you haven't set it yet: " .. st.server_code .. ")" end
-  end
-  local cl = chat.unread > 0 and string.format("Chat & progress  (%d new)", chat.unread) or "Chat & progress"
+  y = y + P(4)
+  -- the buttons: a grid that uses the window's width (more columns when it's wide). Your name, colour,
+  -- invites and the connection's details are in the launcher, so they aren't repeated here.
   local B = {
-    { "Transport sync: " .. (ui.sync_transport and "ON" or "OFF"), ui.sync_transport, function() ui.sync_transport = not ui.sync_transport end },
-    { "Mixing mode: " .. (mixmode and "ON (shared)" or "OFF (own mix)"), mixmode, function()
+    { "Group listen mode: " .. (ui.sync_transport and "ON" or "OFF"), ui.sync_transport, function() ui.sync_transport = not ui.sync_transport end },
+    { "Mixing mode: " .. (mixmode and "ON" or "OFF"), mixmode, function()
         if online() then toggle_mixmode() else ui.msg = "Not connected" end end },
     { "Push my mix to the group mix", false, function()
         if not online() then ui.msg = "Not connected"
@@ -2948,32 +3039,8 @@ local function draw()
                                 (mixmode and " - right now." or "."), "ReaSync", 1) == 1 then
           K.push_my_mix()
         end end },
-    { cl, chat.unread > 0, function() open_panel("chat", true) end },
     { "Rehearsal", false, function() open_panel("rehearsal", true) end },
-    { "Push my project", false, function() if online() then send_full("*") else ui.msg = "Not connected" end end },
-    { "Pull the server's project", false, function()
-        if online() then full_confirmed = true; send_ops({ { op = "request_full" } }); ui.msg = "Requested the server's project"
-        else ui.msg = "Not connected" end end },
-    { ui.paused and "Resume sync" or "Pause sync", not ui.paused, function()
-        ui.paused = not ui.paused
-        reset_baseline()
-        ui.msg = ui.paused and "Paused - local edits are not sent" or "Resumed - use Push/Pull to catch up" end },
-    invite and { st.project_code and "Copy invite" or "Copy pairing code", false, function()
-        if r.CF_SetClipboard then r.CF_SetClipboard(invite); ui.msg = "Invite copied - send it to invite someone"
-        else ui.msg = "Project code: " .. (st.project_code or invite) .. "  (copy invites from the launcher - SWS isn't installed)" end
-      end } or false,
-    { "My colour...", false, function()
-        local picked
-        if r.GR_SelectColor then
-          local ok, c = r.GR_SelectColor(0)
-          if ok and ok ~= 0 and c then local rr, gg, bb = r.ColorFromNative(c); picked = { rr, gg, bb } end
-        else  -- no colour picker: step through the palette
-          local cur = me.hex(me.color())
-          for i, p in ipairs(me.palette) do if me.hex(p) == cur then picked = me.palette[i % #me.palette + 1] end end
-          picked = picked or me.palette[1]
-        end
-        if picked then set_my_color(picked) end end },
-    { me.auto and "Colour my new stuff: ON" or "Colour my new stuff: off", me.auto, function() me.auto = not me.auto; me.save() end },
+    { "Colour my new stuff: " .. (me.auto and "ON" or "OFF"), me.auto, function() me.auto = not me.auto; me.save() end },
     { "Colour my uncoloured stuff", false, function() K.colour_uncoloured() end },
     { "Record here: " .. (ui.rec_shared and "ON" or "OFF"), ui.rec_shared, function()
         ui.rec_shared = not ui.rec_shared
@@ -2996,21 +3063,48 @@ local function draw()
           ui.msg = "Sessions now go to " .. media_dir
         end end },
     { gfx.dock(-1) > 0 and "Undock" or "Dock", false, function() gfx.dock(gfx.dock(-1) > 0 and 0 or 1) end },
+    { "Full-res audio: " .. (K.full_res() and "ON" or "OFF"), K.full_res(), function()
+        if not online() then ui.msg = "Not connected" else K.set_full_res(not K.full_res()) end end },
   }
-  local list = {}
-  for _, b in ipairs(B) do if b then list[#list + 1] = b end end
-  local cols = math.max(2, math.min(6, math.floor((gfx.w - P(20)) / P(250))))
-  local gap, bh = P(8), P(28)
-  local bw = (gfx.w - P(28) - gap * (cols - 1)) / cols
-  y = y + P(2)
-  for i, b in ipairs(list) do
-    local c, row = (i - 1) % cols, (i - 1) // cols
-    if button(P(14) + c * (bw + gap), y + row * (bh + gap), bw, bh, b[1], click, b[2]) then b[3]() end
+  -- grouped under small headings (by B's order above), at most 3 buttons a group so the strip stays short.
+  -- Green means ON. Groups sit side by side when the window is wide and wrap when it's narrow. (Chat,
+  -- sync controls, your name and colour are in the launcher.)
+  local G = {
+    { "MIX", { B[1], B[2], B[3] } },
+    { "AUDIO", { B[12] } },
+    { "COLOURS", { B[5], B[6] } },
+    { "RECORDING", { B[7], B[8] } },
+    { "FOLDERS", { B[9], B[10] } },
+    { "WINDOWS", { B[4], B[11] } },
+  }
+  local bh, ggap = P(26), P(14)
+  local avail = gfx.w - P(28)
+  local gcols = math.max(1, math.min(#G, math.floor((avail + ggap) / (P(200) + ggap))))
+  local gw = math.min(P(250), (avail - ggap * (gcols - 1)) / gcols)
+  y = y + P(4)
+  gfx.setfont(2)
+  local th = gfx.texth
+  gfx.setfont(1)
+  for row0 = 1, #G, gcols do
+    local tallest = 0
+    for gi = row0, math.min(#G, row0 + gcols - 1) do
+      local g, x = G[gi], P(14) + (gi - row0) * (gw + ggap)
+      gfx.setfont(2); gfx.set(0.72, 0.72, 0.78); gfx.x, gfx.y = x + P(1), y; gfx.drawstr(g[1]); gfx.setfont(1)
+      gfx.set(0.3, 0.3, 0.35); gfx.line(x, y + th + P(1), x + gw - 1, y + th + P(1))
+      local by = y + th + P(5)
+      for _, b in ipairs(g[2]) do
+        if b then
+          if button(x, by, gw, bh, b[1], click, b[2]) then b[3]() end
+          by = by + bh + P(5)
+        end
+      end
+      tallest = math.max(tallest, by - y)
+    end
+    y = y + tallest + P(8)
   end
-  y = y + math.ceil(#list / cols) * (bh + gap) + P(4)
 
   -- no scrolling: everything shrinks to fit the window (A-/A+ still set the size you prefer)
-  local content_h = y + P(22)
+  local content_h = y + P(8)
   if gfx.h < content_h and gfx.dock(-1) == 0 and gfx.h < max_h and (ui.fit or 1) >= 1 then
     gfx.init("", gfx.w, math.min(content_h, max_h))   -- a floating window grows first
   end
@@ -3021,10 +3115,6 @@ local function draw()
     ui.fit = math.min(1, fit * math.min(1.1, gfx.h * 0.95 / content_h))
   end
   gfx.mouse_wheel = 0
-  gfx.setfont(2)
-  gfx.set(0.12, 0.12, 0.14); gfx.rect(0, gfx.h - P(20), gfx.w, P(20), 1)
-  gfx.set(0.45, 0.45, 0.5); gfx.x, gfx.y = P(14), gfx.h - P(18)
-  gfx.drawstr("Bridge folder: " .. BASE)
   gfx.update()
 end
 
@@ -3699,8 +3789,7 @@ for name, content in pairs(K.EMBED or {}) do
 end
 K.LOGO_SLOT = 7
 K.logo_ok = gfx.loadimg and r.file_exists(SCRIPT_DIR .. "reasync_logo.png") and gfx.loadimg(K.LOGO_SLOT, SCRIPT_DIR .. "reasync_logo.png") >= 0
-open_panel("chat")
-open_panel("rehearsal")
+open_panel("rehearsal")   -- (Chat & progress is a tab in the launcher now)
 apply_scale()
 r.SetExtState("ReaSync", "dpi", tostring(gfx.ext_retina or 1), true)
 if r.my_getViewport then  -- don't grow taller than the screen
@@ -3710,7 +3799,8 @@ end
 r.atexit(function()
   rlog("ReaSync stopped")
   meta_save(0, true)
-  write_atomic(BASE .. "/reasync_alive.json", json.encode({ t = 0 }))   -- the panels close too
+  write_atomic(BASE .. "/reasync_alive.json", json.encode({ t = 0, run = K.RUN }))   -- the panels close too
+  K.leave("ReaSync stopped")
   restore_rec_icons(); stop_flash(); apply_record_path(false); set_live_tint(false); gfx.quit()
 end)
 rlog("ReaSync %s started - REAPER %s on %s - settings %s - script %s - sessions %s", VERSION, r.GetAppVersion(),

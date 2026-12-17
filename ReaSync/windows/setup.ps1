@@ -15,7 +15,12 @@ try {
     foreach ($f in $c.files) {
         $src = Join-Path $c.source $f
         if (Test-Path -LiteralPath $src) {
-            Copy-Item -LiteralPath $src -Destination (Join-Path $dest $f) -Force
+            $to = Join-Path $dest $f
+            if ($f -like '*.exe' -and (Test-Path -LiteralPath $to)) {   # (a running program can be renamed, not overwritten)
+                Remove-Item -LiteralPath ($to + '.old') -Force -ErrorAction SilentlyContinue
+                Move-Item -LiteralPath $to -Destination ($to + '.old') -Force
+            }
+            Copy-Item -LiteralPath $src -Destination $to -Force
         }
     }
     [System.IO.File]::WriteAllText((Join-Path $dest 'uninstall.ps1'), [string]$c.uninstall, $utf8)
@@ -73,15 +78,18 @@ try {
         $s.Save()
     }
     $launcher = '"' + (Join-Path $dest 'reasync_launcher.py') + '"'
+    $app, $appArgs = $c.pythonw, $launcher
+    $exe = Join-Path $dest 'ReaSync.exe'
+    if (Test-Path -LiteralPath $exe) { $app, $appArgs = $exe, '' }   # the launcher window (it finds Python in install.json)
     $sm = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\ReaSync'
     New-Item -ItemType Directory -Force -Path $sm | Out-Null
-    New-Shortcut (Join-Path $sm 'ReaSync.lnk') $c.pythonw $launcher 'Live-sync REAPER projects with your friends'
+    New-Shortcut (Join-Path $sm 'ReaSync.lnk') $app $appArgs 'Live-sync REAPER projects with your friends'
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     New-Shortcut (Join-Path $sm 'Uninstall ReaSync.lnk') $ps ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $dest 'uninstall.ps1') + '"') 'Remove ReaSync'
     $readme = $ws.CreateShortcut((Join-Path $sm 'ReaSync help.lnk'))
     $readme.TargetPath = Join-Path $dest 'README.md'
     $readme.Save()
-    New-Shortcut (Join-Path $env:Public 'Desktop\ReaSync.lnk') $c.pythonw $launcher 'Live-sync REAPER projects with your friends'
+    New-Shortcut (Join-Path $env:Public 'Desktop\ReaSync.lnk') $app $appArgs 'Live-sync REAPER projects with your friends'
     # the old desktop shortcut (to ReaSync.bat) would start an old copy
     if ($c.user_desktop) {
         $oldlnk = Join-Path $c.user_desktop 'ReaSync.lnk'

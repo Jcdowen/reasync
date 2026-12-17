@@ -31,6 +31,8 @@ import os
 import secrets
 import shutil
 import socket
+import ssl
+import subprocess
 import sys
 import time
 import traceback
@@ -47,6 +49,11 @@ from reasync_bridge import (  # noqa: E402
 
 DEFAULT_PORT = 9340
 SNAPSHOT_EVERY, SNAPSHOT_KEEP = 600, 144
+# Proxies (1.4.0+): every uncompressed audio file over PROXY_MIN gets a small Opus copy (ffmpeg, on the CPU at
+# low priority), and clients that haven't switched on Full-res get that instead of the original.
+PROXY_MIN = 50_000_000
+PROXY_BITRATE = "128k"
+PROXY_SOURCES = {".wav", ".wave", ".bwf", ".w64", ".aif", ".aiff", ".aifc", ".flac", ".caf", ".rf64"}
 MAX_IMPORT = 8 * 1024 ** 3            # biggest project .zip the dashboard takes
 TEST_CHUNK_DELAY = float(os.environ.get("REASYNC_TEST_CHUNK_DELAY") or 0)   # (tests: slow transfers down)
 MAX_UPDATE_ZIP = 64 * 1024 ** 2       # biggest ReaSync update .zip the dashboard takes
@@ -204,6 +211,81 @@ class Project:
             p.unlink(missing_ok=True)
         self.last_snapshot_dirty = False
         log(f"[{self.name}] snapshot saved")
+
+    # ----- restore points (the snapshots) -----
+    def restore_points(self):
+        """Newest first: [{name, t, tracks, items, names}] - a summary of each snapshot (cached by file name)."""
+        cache = self.__dict__.setdefault("snap_info", {})
+        out = []
+        for f in sorted(self.snapshots.glob("state-*.json"), reverse=True):
+            if f.name not in cache:
+                try:
+                    st = json.loads(f.read_text(encoding="utf-8"))
+                    tracks = sorted((st.get("tracks") or {}).values(), key=lambda t: t.get("idx", 0))
+                    cache[f.name] = {"tracks": len(tracks), "items": len(st.get("items") or {}),
+                                     "names": [str(t.get("name") or "")[:40] for t in tracks[:8]]}
+                except (OSError, ValueError, AttributeError):
+                    continue
+            try:
+                t = time.mktime(time.strptime(f.name[6:21], "%Y%m%d-%H%M%S"))
+            except ValueError:
+                t = f.stat().st_mtime
+            out.append(dict(cache[f.name], name=f.name, t=t))
+        return out
+
+    def restore_op(self, name):
+        """The 'full' op that puts a snapshot back (only a file in snapshots/, by its plain name)."""
+        if not isinstance(name, str) or "/" in name or "\\" in name or not name.startswith("state-") or not name.endswith(".json"):
+            raise ValueError("no such restore point")
+        f = self.snapshots / name
+        if not f.is_file():
+            raise ValueError("that restore point is gone (only the last day is kept)")
+        st = json.loads(f.read_text(encoding="utf-8"))
+        tracks = sorted((st.get("tracks") or {}).values(), key=lambda t: t.get("idx", 0))
+        return {"op": "full", "tracks": tracks, "items": list((st.get("items") or {}).values()),
+                "markers": list((st.get("markers") or {}).values()), "tempo": st.get("tempo"),
+                "loop": st.get("loop"), "mix": bool(st.get("mix")), "session": self.name, "project": self.id}
+
+    def proxy_path(self, name) -> Path:
+        return self.folder / "proxies" / (Path(name).name + ".proxy.opus")
+
+    @staticmethod
+    def proxy_worthy(f: Path, size=None) -> bool:
+        try:
+            return f.suffix.lower() in PROXY_SOURCES and (size if size is not None else f.stat().st_size) > PROXY_MIN
+        except OSError:
+            return False
+
+    def proxy_ready(self, f: Path):
+        """The proxy of this media file if it's made and up to date, else None."""
+        px = self.proxy_path(f.name)
+        try:
+            if px.stat().st_mtime >= f.stat().st_mtime:
+                return px
+        except OSError:
+            pass
+        return None
+
+    def media_size(self):
+        """(bytes, files, start_bytes) of the project's audio on the server: everything (Full-res), and what
+        joining downloads with proxies (a proxy where there is one). Cached for a minute."""
+        now = time.monotonic()
+        got = getattr(self, "_media_size", None)
+        if got and now - got[0] < 60:
+            return got[1]
+        total = count = start = 0
+        try:
+            for f in self.media.rglob("*"):
+                if f.is_file() and not f.name.endswith(".part"):
+                    size = f.stat().st_size
+                    total += size
+                    count += 1
+                    px = self.proxy_ready(f) if self.proxy_worthy(f, size) else None
+                    start += px.stat().st_size if px else size
+        except OSError:
+            pass
+        self._media_size = (now, (total, count, start))
+        return total, count, start
 
     def add_chat(self, m):
         self.chat.append(m)
@@ -443,6 +525,7 @@ class Server:
             key_file.write_text(key)
             os.chmod(key_file, 0o600)
         self.admin_key = key
+        self.tls, self.cert_hash = None, ""   # (loaded by main(), so the CLI commands never make files as root)
         self.name = args.name or "ReaSync server"
         self.projects = {}
         for f in sorted(self.root.iterdir()):
@@ -704,6 +787,94 @@ class Server:
         if self.auth_blocked(ip):
             log(f"{ip} got {AUTH_FAIL_MAX} codes wrong - refusing it for a while")
 
+    # ----- encryption -----
+    def load_tls(self):
+        """The server's TLS certificate (data/tls/), made with openssl the first time. Without openssl the
+        server still runs, unencrypted, as before. Returns (SSLContext or None, sha256 of the certificate)."""
+        if getattr(self.args, "no_tls", False):
+            return None, ""
+        d = self.data / "tls"
+        cert, key = d / "cert.pem", d / "key.pem"
+        if not (cert.exists() and key.exists()):
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                                "-nodes", "-keyout", str(key), "-out", str(cert), "-days", "36500", "-subj", "/CN=reasync"],
+                               check=True, capture_output=True, timeout=60)
+                os.chmod(key, 0o600)
+                log("made the server's encryption certificate (data/tls)")
+            except (OSError, subprocess.SubprocessError) as e:
+                log(f"no encryption: couldn't make a certificate with openssl ({e}) - install openssl and restart")
+                return None, ""
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(str(cert), str(key))
+            der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+            return ctx, hashlib.sha256(der).hexdigest()
+        except (OSError, ssl.SSLError, ValueError) as e:
+            log(f"no encryption: the certificate in {d} doesn't load ({e}) - delete that folder and restart")
+            return None, ""
+
+    async def listen(self, host, port):
+        """One port for both: a client that speaks first with a TLS hello gets TLS; one that waits for us
+        (every ReaSync before 1.4.0) gets the plain challenge as always."""
+        loop = asyncio.get_running_loop()
+        if host in ("", "0.0.0.0", None) and socket.has_dualstack_ipv6():
+            lsock = socket.create_server(("", port), family=socket.AF_INET6, dualstack_ipv6=True, backlog=128)
+        else:
+            lsock = socket.create_server((host or "", port), backlog=128)
+        lsock.setblocking(False)
+        self.listen_sock = lsock
+
+        async def accept_loop():
+            while True:
+                try:
+                    conn, _ = await loop.sock_accept(lsock)
+                except OSError as e:
+                    log(f"accept failed: {e}")
+                    await asyncio.sleep(0.5)
+                    continue
+                asyncio.ensure_future(self.sniff(conn))
+        asyncio.ensure_future(accept_loop())
+
+    async def sniff(self, conn):
+        loop = asyncio.get_running_loop()
+        conn.setblocking(False)
+        tls = False
+        if self.tls is not None:
+            end = time.monotonic() + 0.35   # (a TLS client sends its hello at once; old clients wait for us)
+            while time.monotonic() < end:
+                try:
+                    first = conn.recv(1, socket.MSG_PEEK)
+                    tls = first == b"\x16"
+                    if not first:
+                        conn.close()
+                        return
+                    break
+                except (BlockingIOError, InterruptedError):
+                    await asyncio.sleep(0.02)
+                except OSError:
+                    conn.close()
+                    return
+        reader = asyncio.StreamReader(limit=LINE_LIMIT)
+        protocol = asyncio.StreamReaderProtocol(reader)
+        try:
+            if tls:
+                transport, _ = await loop.connect_accepted_socket(lambda: protocol, conn, ssl=self.tls,
+                                                                  ssl_handshake_timeout=15)
+            else:
+                transport, _ = await loop.connect_accepted_socket(lambda: protocol, conn)
+        except (OSError, ssl.SSLError, asyncio.TimeoutError, ConnectionError) as e:
+            log(f"a connection failed to start{' encrypted' if tls else ''}: {e}")
+            try:
+                conn.close()
+            except OSError:
+                pass
+            return
+        writer = asyncio.StreamWriter(transport, protocol, reader, loop)
+        await self.on_client(reader, writer)
+
     # ----- connections -----
     async def on_client(self, reader, writer):
         addr = writer.get_extra_info("peername")
@@ -733,8 +904,13 @@ class Server:
         """The challenge/response. Returns run_session's arguments for a project member, else None."""
         try:
             nonce = secrets.token_hex(16)
-            await self.send_raw(writer, {"type": "challenge", "nonce": nonce, "proto": PROTO, "name": self.name,
-                                         "server": True})
+            encrypted = writer.get_extra_info("ssl_object") is not None
+            ch = {"type": "challenge", "nonce": nonce, "proto": PROTO, "name": self.name, "server": True}
+            if self.tls is not None:
+                ch["tls"] = True   # (tells a plain 1.4.0+ client to come back encrypted)
+            await self.send_raw(writer, ch)
+            # every code proved on an encrypted connection is tied to our certificate (see rb.bind_nonce)
+            nonce = rb.bind_nonce(nonce, self.cert_hash if encrypted else "")
             hello = await self.recv_raw(reader)
             if not isinstance(hello, dict):
                 raise ValueError("not a hello")
@@ -813,12 +989,45 @@ class Server:
                 p = self.projects.get(q.get("id")) if isinstance(q, dict) else None
                 if p and hmac.compare_digest(str(q.get("mac", "")), self.mac(p.password, nonce)):
                     on = p.online()
-                    out[str(p.id)] = {"online": len(on), "names": on, "total": len(p.members()), "name": p.name}
+                    size, files, start = await asyncio.get_running_loop().run_in_executor(None, p.media_size)
+                    out[str(p.id)] = {"online": len(on), "names": on, "total": len(p.members()), "name": p.name,
+                                      "bytes": size, "files": files, "proxy_bytes": start}
                 elif p:
                     wrong += 1     # (each one is a guess at that project's code)
             if wrong:
                 self.auth_failed((writer.get_extra_info("peername") or ("?",))[0], wrong)
             await self.send_raw(writer, {"type": "presence", "online": len(everyone), "projects": out})
+        elif hello.get("action") in ("restore_points", "restore"):
+            q = hello.get("project") if isinstance(hello.get("project"), dict) else {}
+            p = self.projects.get(q.get("id"))
+            if not (p and hmac.compare_digest(str(q.get("mac", "")), self.mac(p.password, nonce))):
+                self.auth_failed((writer.get_extra_info("peername") or ("?",))[0])
+                await self.send_raw(writer, {"type": "error", "error": "wrong project code"})
+            elif hello["action"] == "restore_points":
+                pts = await asyncio.get_running_loop().run_in_executor(None, p.restore_points)
+                await self.send_raw(writer, {"type": "restore_points", "points": pts, "every": SNAPSHOT_EVERY})
+            else:
+                try:
+                    op = p.restore_op(hello.get("name"))
+                except (ValueError, OSError) as e:
+                    await self.send_raw(writer, {"type": "error", "error": str(e)})
+                else:
+                    who = " ".join(str(hello.get("by") or "someone").split())[:40] or "someone"
+                    p.dirty = p.last_snapshot_dirty = True
+                    p.snapshot()                      # (so the restore itself can be undone)
+                    trev = p.apply([op], who)
+                    p.save(force=True)
+                    self.route(p, [op], origin=None, trev=trev)
+                    when = hello.get("name", "")[6:21]
+                    log(f"[{p.name}] {who} restored the project to {when} ({len(op['tracks'])} tracks)")
+                    msg = {"user": "ReaSync", "text": f"{who} put the project back to how it was at "
+                           f"{when[9:11]}:{when[11:13]} on {when[6:8]}/{when[4:6]}", "t": time.time()}
+                    try:
+                        p.add_chat(msg)
+                        self.route(p, [{"op": "chat", **msg}], origin=None)
+                    except OSError:
+                        pass
+                    await self.send_raw(writer, {"type": "ok"})
         elif hello.get("action") in ("update_info", "update_get") and hello.get("cnonce"):
             # the launcher's own updates: prove we're the real server first (we know the server secret)
             proof = self.mac(self.admin_key.encode(), "host:" + str(hello["cnonce"]))
@@ -864,6 +1073,7 @@ class Server:
         peer.joins = self.joins[key]
         peer.version, peer.incomplete, peer.build = str(hello.get("version") or "0"), bool(hello.get("incomplete")), hello.get("build")
         peer.cnonce = str(hello.get("cnonce") or "")[:64]
+        peer.proxies, peer.full_res = bool(hello.get("proxies")), bool(hello.get("full_res"))
         p.peers[cid] = peer
         p.add_member(name)
         log(f"[{p.name}] {name} joined ({len(p.peers)} in the project)")
@@ -1049,6 +1259,17 @@ class Server:
             fut = peer.offer_waiters.get(msg.get("id"))
             if fut and not fut.done():
                 fut.set_result(bool(msg.get("want")))
+        elif t == "prefs":   # (1.4.0+) Full-res switched on or off
+            peer.full_res = bool(msg.get("full_res"))
+            for k in [k for k in p.need_seen if k[0] == peer.pid]:
+                p.need_seen.pop(k, None)   # (their next request for the originals is answered at once)
+            log(f"[{p.name}] {peer.name} switched Full-res {'on' if peer.full_res else 'off'}")
+        elif t == "file_stop":   # (1.4.0+) they paused their downloads: stop sending that file
+            stops = getattr(peer, "stops", None)
+            if stops is None:
+                stops = peer.stops = set()
+            if len(stops) < 1000:
+                stops.add(str(msg.get("id")))
         elif t == "file_chunk":
             inc = peer.incoming.get(msg.get("id"))
             if inc:
@@ -1081,6 +1302,8 @@ class Server:
                     peer.files_in += 1
                     self.counters["bytes_in"] += inc["size"]
                     log(f"[{p.name}] stored {inc['final'].name}")
+                    if p.proxy_worthy(inc["final"]):
+                        self.want_proxy(p, inc["final"])
                     # everyone else gets it now (they skip it if they have it already)
                     p.wanted.pop(inc["final"].name, None)
                     for x in list(p.peers.values()):
@@ -1207,6 +1430,70 @@ class Server:
             if peer.alive:
                 peer.writer.close()
 
+    # ----- proxies -----
+    def want_proxy(self, p, fp: Path) -> bool:
+        """Queue making this file's proxy. False when there won't be one (no ffmpeg, or it failed)."""
+        if not getattr(self, "ffmpeg", None):
+            return False
+        key = str(fp)
+        if key in self.proxy_failed:
+            return False
+        if key not in self.proxy_pending:
+            self.proxy_pending.add(key)
+            self.proxy_q.put_nowait((p, fp))
+        return True
+
+    async def proxy_worker(self):
+        while True:
+            p, fp = await self.proxy_q.get()
+            key = str(fp)
+            try:
+                if p.proxy_ready(fp) or not fp.exists():
+                    continue
+                px = p.proxy_path(fp.name)
+                px.parent.mkdir(parents=True, exist_ok=True)
+                tmp = px.with_name(px.name + ".part")
+                cmd = [self.ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(fp),
+                       "-map", "0:a:0", "-vn", "-c:a", "libopus", "-b:a", PROXY_BITRATE, "-f", "ogg", str(tmp)]
+                kw = {"preexec_fn": lambda: os.nice(15)} if os.name == "posix" else {}
+                t0 = time.monotonic()
+                proc = await asyncio.create_subprocess_exec(*cmd, stdin=asyncio.subprocess.DEVNULL,
+                                                            stdout=asyncio.subprocess.DEVNULL,
+                                                            stderr=asyncio.subprocess.PIPE, **kw)
+                try:
+                    _, err = await asyncio.wait_for(proc.communicate(), 3600)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    err = b"took over an hour"
+                if proc.returncode == 0 and tmp.exists() and tmp.stat().st_size > 0:
+                    os.replace(tmp, px)
+                    p._media_size = None
+                    log(f"[{p.name}] made a proxy of {fp.name}: {fp.stat().st_size / 1e6:.0f} MB -> "
+                        f"{px.stat().st_size / 1e6:.1f} MB in {time.monotonic() - t0:.1f}s")
+                else:
+                    tmp.unlink(missing_ok=True)
+                    self.proxy_failed.add(key)
+                    log(f"[{p.name}] couldn't make a proxy of {fp.name} (the original is sent instead): "
+                        f"{(err or b'').decode('utf-8', 'replace').strip()[:300]}")
+            except (OSError, ValueError) as e:
+                self.proxy_failed.add(key)
+                log(f"[{p.name}] couldn't make a proxy of {fp.name}: {e}")
+            finally:
+                self.proxy_pending.discard(key)
+
+    def proxy_scan(self):
+        """Every big file without an up-to-date proxy (at start, and every few minutes). Runs on a worker
+        thread; the caller queues them."""
+        out = []
+        for p in list(self.projects.values()):
+            try:
+                for f in p.media.rglob("*"):
+                    if f.is_file() and p.proxy_worthy(f) and not p.proxy_ready(f):
+                        out.append((p, f))
+            except OSError:
+                pass
+        return out
+
     def queue_file(self, peer, path_s):
         name = Path(path_s).name
         if name in peer.in_flight:
@@ -1243,6 +1530,14 @@ class Server:
         if self.send_dropped(peer, path_s):
             log(f"[{peer.project.name}] not sending {fp.name} to {peer.name}: its track/items were deleted")
             return
+        proxy_of = None
+        if getattr(peer, "proxies", False) and not getattr(peer, "full_res", False) and peer.project.proxy_worthy(fp):
+            px = peer.project.proxy_ready(fp)
+            if px:
+                proxy_of, fp = fp.name, px
+            elif self.want_proxy(peer.project, fp):   # being made: send it when it's ready (seconds)
+                loop.call_later(3, lambda: self.queue_file(peer, path_s) if peer.alive else None)
+                return
         size = fp.stat().st_size
         digest = await loop.run_in_executor(None, sha1_file, fp)
         fid = secrets.token_hex(8)
@@ -1250,8 +1545,10 @@ class Server:
         peer.offer_waiters[fid] = fut
         peer.out_xfer = {"name": fp.name, "size": size, "done": 0, "t0": time.monotonic(), "waiting": True}
         try:
-            await peer.send({"type": "file_offer", "id": fid, "path": path_s, "name": fp.name,
-                             "size": size, "sha1": digest})
+            offer = {"type": "file_offer", "id": fid, "path": path_s, "name": fp.name, "size": size, "sha1": digest}
+            if proxy_of:
+                offer["proxy_of"] = proxy_of
+            await peer.send(offer)
             want = await asyncio.wait_for(fut, 60.0)
         except asyncio.TimeoutError:
             want = False
@@ -1275,6 +1572,10 @@ class Server:
                             await peer.send({"type": "file_cancel", "id": fid})
                             log(f"[{peer.project.name}] stopped sending {fp.name} to {peer.name}: "
                                 "its track/items were deleted")
+                            return
+                        if fid in getattr(peer, "stops", ()):
+                            peer.stops.discard(fid)
+                            log(f"[{peer.project.name}] {peer.name} paused downloads - stopped sending {fp.name}")
                             return
                     chunk = f.read(CHUNK)
                     if not chunk:
@@ -1307,6 +1608,12 @@ class Server:
                     p.save()
                 except OSError as e:
                     log(f"[{p.name}] couldn't save: {e}")
+            if self.ffmpeg and time.time() - getattr(self, "last_proxy_scan", time.time()) >= 300:
+                self.last_proxy_scan = time.time()
+                for p, f in await asyncio.get_running_loop().run_in_executor(None, self.proxy_scan):
+                    self.want_proxy(p, f)
+            if not hasattr(self, "last_proxy_scan"):
+                self.last_proxy_scan = time.time()
             if time.time() - last_snap >= SNAPSHOT_EVERY:
                 last_snap = time.time()
                 for p in self.projects.values():
@@ -1358,14 +1665,26 @@ class Server:
         if mod:
             self.discord = mod.DiscordBot(self, log)
             await self.discord.restart()
-        server = await asyncio.start_server(self.on_client, self.args.bind, self.args.port, limit=LINE_LIMIT)
+        self.tls, self.cert_hash = self.load_tls()
+        await self.listen(self.args.bind, self.args.port)
         log(f"ReaSync server {VERSION} | data: {self.data} | listening on {self.args.bind}:{self.args.port}"
+            + (" (encrypted, and plain for clients before 1.4.0)" if self.tls else " (NOT encrypted)")
             + (f" | running the uploaded copy in {HERE}" if HERE != INSTALL_DIR else ""))
         log(f"client files offered as updates: ReaSync {self.client_version} ({self.build}) from {self.client_dir}")
         if not self.args.no_upnp:
             await asyncio.get_running_loop().run_in_executor(None, self.setup_upnp)
         log(f"projects: {len(self.projects)} | the server code points at {self.advertised_ip()}:{self.ext_port()}"
             "  (print it with: reasync code)")
+        self.proxy_q, self.proxy_pending, self.proxy_failed = asyncio.Queue(), set(), set()
+        self.ffmpeg = None if getattr(self.args, "no_proxies", False) else shutil.which("ffmpeg")
+        if self.ffmpeg:
+            asyncio.ensure_future(self.proxy_worker())
+            for p, f in await asyncio.get_running_loop().run_in_executor(None, self.proxy_scan):
+                self.want_proxy(p, f)
+            log(f"proxies: files over {PROXY_MIN // 1_000_000} MB get an Opus {PROXY_BITRATE} copy (ffmpeg: {self.ffmpeg})"
+                + (f" - {self.proxy_q.qsize()} to make" if self.proxy_q.qsize() else ""))
+        else:
+            log("proxies: off - install ffmpeg (sudo apt install ffmpeg) and restart to send small copies of big files")
         asyncio.ensure_future(self.housekeeping())
 
         async def booted_ok():
@@ -1379,8 +1698,7 @@ class Server:
             except OSError as e:
                 log(f"web dashboard not started (port {self.args.web_port}): {e}")
         try:
-            async with server:
-                await server.serve_forever()
+            await asyncio.Event().wait()   # (serve until stopped)
         finally:
             for p in self.projects.values():
                 p.save(force=True)
@@ -1396,6 +1714,8 @@ def parse_args(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     r = sub.add_parser("run", help="serve")
     r.add_argument("--bind", default="0.0.0.0")
+    r.add_argument("--no-tls", action="store_true", help="don't encrypt (no certificate, plain connections only)")
+    r.add_argument("--no-proxies", action="store_true", help="never make or send proxies (everyone gets the originals)")
     r.add_argument("--name", default="")
     r.add_argument("--no-upnp", action="store_true")
     r.add_argument("--web-port", type=int, default=8080, help="dashboard port (0 = off)")

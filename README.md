@@ -47,6 +47,7 @@ Requirements: REAPER, and Python 3 (the setup offers to install it). Everything 
 | Path | What's in it |
 |---|---|
 | `ReaSync/` | Exactly what ships: the REAPER script (`ReaSync.lua`), panels, bridge, launcher, server, dashboard, Discord bot and the server installer. |
+| `launcher/` | The launcher window, `ReaSync.exe` (Rust, egui): Projects, Log and Settings tabs. Its logic runs in `reasync_launcher.py --serve`. |
 | `test/` | Tests that run on Linux with no REAPER. `e2e.py` loads the Lua script into real Lua 5.4 states against a mock REAPER, with real bridge and server processes. |
 | `tools/` | `bump.py`, `embed.py`, `embed_launcher.py`, `package.py`, and `make_logo.py` (draws the logo). |
 
@@ -56,6 +57,7 @@ Requirements: REAPER, and Python 3 (the setup offers to install it). Everything 
 sh test/run_all.sh          # all suites, about 15 minutes; needs lua5.4
 python3 tools/embed.py      # after editing a panel script
 python3 tools/embed_launcher.py   # after editing ReaSync/windows/*.ps1
+cd launcher && cargo build --release   # the launcher window (Windows)
 ```
 
 Release:
@@ -63,6 +65,6 @@ Release:
 1. `python3 tools/bump.py X.Y.Z`
 2. Run the embed tools.
 3. `sh test/run_all.sh`
-4. `python3 tools/package.py` writes `dist/ReaSync-X.Y.Z.zip` and `dist/ReaSync-X.Y.Z-client.zip`.
+4. `python3 tools/package.py` (on Windows: it builds `ReaSync.exe` into the zips) writes `dist/ReaSync-X.Y.Z.zip` and `dist/ReaSync-X.Y.Z-client.zip`.
 5. Tag `vX.Y.Z` and attach both zips to a GitHub release. PCs download updates from here, so the release must exist (and the repository must be public) before the next step.
 6. Drag the full zip onto the dashboard's Update box.
