@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Opening ReaSync...</title>
+<link rel="icon" href="../logo.png">
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#141418;color:#e8e8ec;font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+  .card{background:#1e1e24;border:1px solid #2c2c34;border-radius:14px;padding:30px 34px;max-width:440px;text-align:center;box-shadow:0 10px 40px #0008}
+  img{width:64px;height:64px}
+  h1{font-size:21px;margin:10px 0 4px}
+  p{color:#9a9aa6;margin:8px 0}
+  a.btn{display:inline-block;margin-top:14px;padding:10px 20px;border-radius:8px;background:#c9352e;color:#fff;text-decoration:none;font-weight:600}
+  a{color:#7ab8f5}
+  small{display:block;margin-top:18px;color:#6e6e7a}
+</style>
+</head>
+<body>
+<div class="card">
+  <img src="../logo.png" alt="">
+  <h1 id="title">Opening ReaSync...</h1>
+  <p id="what">Your browser will ask to open <b>ReaSync</b>. Say yes, and the launcher opens the project.</p>
+  <a class="btn" id="open" href="#">Open in ReaSync</a>
+  <small>Nothing happened? You need ReaSync 1.4.6 or newer on this PC:
+    <a href="https://github.com/Jcdowen/reasync/releases/latest">download it</a>, run <i>ReaSync Setup.bat</i>, then click the link again.</small>
+</div>
+<script>
+// Only the project code, the server code and the title are passed on, and only to reasync://.
+// They come after the # in this page's address, which browsers never send to the website.
+(function () {
+  var q = new URLSearchParams(location.hash.slice(1)), out = new URLSearchParams();
+  var p = q.get("p") || "", s = q.get("s") || "", n = (q.get("n") || "").slice(0, 80);
+  if (!/^[0-9A-Za-z-]{13,20}$/.test(p)) {
+    document.getElementById("title").textContent = "That link is incomplete";
+    document.getElementById("what").textContent = "It has no project code in it. Ask for a new link.";
+    document.getElementById("open").style.display = "none";
+    return;
+  }
+  out.set("p", p);
+  if (/^SRV-[0-9A-Za-z-]{20,40}$/.test(s)) out.set("s", s);
+  if (n) {
+    out.set("n", n);
+    document.getElementById("title").textContent = "Opening “" + n + "”...";
+  }
+  var link = "reasync://open/?" + out.toString().replace(/\+/g, "%20");
+  document.getElementById("open").href = link;
+  history.replaceState(null, "", location.pathname);   // (the codes don't stay in the address bar)
+  location.href = link;
+})();
+</script>
+</body>
+</html>

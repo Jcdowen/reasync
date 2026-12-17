@@ -117,5 +117,9 @@ finally:
     except subprocess.TimeoutExpired:
         srv.kill()
     hub.shutdown()
+    if os.name == "nt":   # (a server that restarted itself on Windows runs on as its own process)
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*xwupg*reasync_server.py*' } | "
+                        "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"], capture_output=True)
 print(f"{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

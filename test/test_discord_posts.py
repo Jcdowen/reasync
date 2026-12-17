@@ -7,6 +7,7 @@ import asyncio, json, sys, tempfile, time, types
 from pathlib import Path
 sys.path.insert(0, APP)
 import reasync_discord as rd
+import reasync_bridge as rb
 
 class FakeDiscord:
     def __init__(self):
@@ -28,14 +29,15 @@ class FakeDiscord:
         if method == "POST" and path == "/channels/5/threads":
             await asyncio.sleep(0.1)   # (Discord takes a moment: plenty of time for a second update to start)
             self.n += 1; tid = str(self.n)
-            pid = body["message"]["components"][0]["components"][0]["custom_id"][5:]
-            self.threads[tid] = {"name": body["name"], "archived": False, "owner": "77", "pid": pid}
+            btn = body["message"]["components"][0]["components"][0]
+            pid = str(rb.parse_project_code(rb.parse_open_link(btn["url"])["project"])[0])
+            self.threads[tid] = {"name": body["name"], "archived": False, "owner": "77", "pid": pid, "btn": btn}
             return 201, {"id": tid, "message": {"id": tid}}
         if method == "GET" and path.startswith("/channels/") and "/messages" in path:
             t = self.threads.get(path.split("/")[2])
             if not t: return 404, {}
             return 200, [{"id": path.split("/")[2], "author": {"id": t["owner"]}, "embeds": [{}],
-                          "components": [{"components": [{"custom_id": f"join:{t.get('pid')}"}]}] if t.get("pid") else []}]
+                          "components": [{"components": [t.get("btn") or {"custom_id": f"join:{t.get('pid')}"}]}] if t.get("pid") else []}]
         if method == "DELETE" and path.startswith("/channels/"):
             self.threads.pop(path.split("/")[2], None); return 204, None
         if method == "PATCH":
@@ -44,7 +46,8 @@ class FakeDiscord:
 
 def bot(fake, projects):
     tmp = Path(tempfile.mkdtemp())
-    srv = types.SimpleNamespace(data=tmp, projects=projects)
+    srv = types.SimpleNamespace(data=tmp, projects=projects, code_for=lambda p: rb.make_project_code(p.id, bytes(16)),
+                                server_code=lambda: rb.make_server_code("1.2.3.4", 9340, bytes(16)))
     b = rd.DiscordBot(srv, lambda *a: None)
     b.cfg.update(channel="5", token="x"); b.state, b.guild_id, b.bot_user, b.forum = "online", "9", "77", True
     b.rest = fake.rest
@@ -85,6 +88,16 @@ async def main():
     b = bot(f, {2: proj(2, "Kokomo")})
     await b.sync_channel()
     ok.append(("an archived post the bot forgot is used, not made again", sorted(f.threads) == ["500"] and b.cfg["threads"]["2"]["thread"] == "500"))
+    # 4b. a post made with the Open project button (1.4.6) is found again by the project code in its link
+    f = FakeDiscord(); pr = {3: proj(3, "Linked")}; b = bot(f, pr)
+    await b.sync_channel()
+    first = dict(b.cfg["threads"]); b.cfg["threads"] = {}; b.posted.clear(); b.reconciled = 0
+    await b.sync_channel()
+    btn = f.threads[first["3"]["thread"]]["btn"]
+    ok.append(("a post's Open project button links to the project (codes after the #), and the post is found again by it",
+               btn["style"] == 5 and btn["url"].startswith(rb.OPEN_PAGE + "#")
+               and rb.parse_open_link(btn["url"])["project"] == rb.make_project_code(3, bytes(16))
+               and len(f.threads) == 1 and b.cfg["threads"]["3"]["thread"] == first["3"]["thread"]))
     # 5. the arrangement picture: attached to the post, drawn again only when the arrangement changes
     import wave
     d = Path(tempfile.mkdtemp()); (d / "media").mkdir()

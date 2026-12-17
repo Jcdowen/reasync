@@ -4,6 +4,7 @@
 
 mod chat;
 mod helper;
+mod link;
 mod logs;
 mod session;
 
@@ -133,6 +134,10 @@ enum Pending {
     /// a backup before deleting: then the delete itself
     Backup { code: String, name: String, confirm: String },
     Delete { name: String },
+    /// a reasync:// link was clicked
+    OpenLink,
+    /// joined from a link: then open it
+    JoinOpen,
 }
 
 #[derive(Deserialize, Clone)]
@@ -179,6 +184,8 @@ enum Dialog {
     Install,
     Update { version: String, missing: Vec<String> },
     Message { title: String, text: String },
+    /// a reasync:// link to a project that isn't in the list yet: join it?
+    JoinLink { name: String, text: String },
 }
 
 struct Note {
@@ -235,6 +242,11 @@ struct App {
     next_chat: Instant,
     read_sent: Instant,
     last_unread: u64,
+    /// held while this window is open (a second ReaSync.exe hands its link over instead)
+    _lock: Option<std::fs::File>,
+    /// a reasync:// link waiting to be opened
+    link: Option<String>,
+    next_link: Instant,
 }
 
 struct Args {
@@ -325,7 +337,7 @@ fn open_path(p: &str) {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> App {
+    fn new(cc: &eframe::CreationContext, lock: Option<std::fs::File>, first_link: Option<String>) -> App {
         let here = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
@@ -413,6 +425,9 @@ impl App {
             next_chat: now,
             read_sent: now,
             last_unread: 0,
+            _lock: lock,
+            link: first_link,
+            next_link: now,
         };
         app.call("state", json!({}), Pending::State);
         app
@@ -486,6 +501,34 @@ impl App {
 
     fn base(&self) -> Option<PathBuf> {
         self.st.as_ref().map(|s| PathBuf::from(&s.base))
+    }
+
+    fn open_from_link(&mut self, code: String, name: String) {
+        self.tab = Tab::Projects;
+        if self.name.trim().is_empty() {
+            self.fail("ReaSync", format!("Pick your name first (top of the window) - it's what others see. Then press Open on \u{201c}{name}\u{201d}."));
+        } else {
+            self.call_busy("open", json!({"code": code}), Pending::Open { name }, "Starting...");
+        }
+    }
+
+    /// Links handed over by another ReaSync.exe, and the one waiting to be opened.
+    fn links(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if now >= self.next_link {
+            self.next_link = now + Duration::from_millis(400);
+            if let Some(l) = link::take_handed(&link::base_dir()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if !l.is_empty() {
+                    self.link = Some(l);
+                }
+            }
+        }
+        if self.link.is_some() && self.st.is_some() && self.busy.is_none() && self.helper.is_some() {
+            let url = self.link.take().unwrap_or_default();
+            self.call("open_link", json!({"url": url}), Pending::OpenLink);
+        }
     }
 
     fn relaunch(&self, exe: &Path) {
@@ -661,6 +704,32 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     self.fail("Update ReaSync", format!("The update didn't install:\n{error}"));
+                }
+            }
+            Pending::OpenLink => {
+                if !ok {
+                    self.fail("Open project", format!("Couldn't open that link:\n{error}"));
+                } else if result.get("known").and_then(Value::as_bool).unwrap_or(false) {
+                    let code = result.get("code").and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = result.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    self.open_from_link(code, name);
+                } else {
+                    let name = result.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let text = result.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    self.dialog = Some(Dialog::JoinLink { name, text });
+                }
+            }
+            Pending::JoinOpen => {
+                if ok && result.get("code").is_some() {
+                    let code = result.get("code").and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = result.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    self.dialog = None;
+                    self.call("state", json!({}), Pending::State);
+                    self.open_from_link(code, name);
+                } else if ok {
+                    self.fail("Couldn't join", "That link has no project in it.");
+                } else {
+                    self.fail("Couldn't join", error);
                 }
             }
             Pending::Open { name } => {
@@ -1818,6 +1887,23 @@ impl App {
                     });
                 });
             }
+            Dialog::JoinLink { name, text } => {
+                window("Open project").show(ctx, |ui| {
+                    let shown = if name.is_empty() { "this project".to_string() } else { format!("\u{201c}{name}\u{201d}") };
+                    ui.label(RichText::new(format!("Join {shown} and open it?")).strong());
+                    ui.label(RichText::new("It's added to your projects, and REAPER opens it with everyone who's in it.").color(MUTED));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(egui::Button::new(RichText::new("Join and open").strong()).fill(ACCENT.gamma_multiply(0.75))).clicked() {
+                            let t = text.clone();
+                            self.call_busy("join", json!({"text": t}), Pending::JoinOpen, "Checking the code with the server...");
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
             Dialog::Message { title, text } => {
                 let t = title.clone();
                 window(&t).show(ctx, |ui| {
@@ -1839,6 +1925,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.pump(ctx);
         self.tick();
+        self.links(ctx);
         self.chat_attention(ctx);
         ctx.request_repaint_after(Duration::from_millis(400));
 
@@ -1912,8 +1999,22 @@ fn main() -> eframe::Result {
     if let Some(i) = icon() {
         vp = vp.with_icon(std::sync::Arc::new(i));
     }
+    // one launcher window: a second one (e.g. a clicked reasync:// link) hands over to it and quits
+    let base = link::base_dir();
+    let first_link = link::from_args(std::env::args());
+    // (a click on a link hands over at once; otherwise wait a moment: an update starts the new window
+    // just before the old one closes)
+    let lock = match link::wait_for_lock(&base, if first_link.is_some() { 0 } else { 3 }) {
+        link::Lock::Mine(f) => Some(f),
+        link::Lock::Taken => {
+            link::hand_over(&base, first_link.as_deref().unwrap_or(""));
+            return Ok(());
+        }
+        link::Lock::Unknown => None,
+    };
+    let _ = link::take_handed(&base); // (one left over from before isn't for now)
     let options = eframe::NativeOptions { viewport: vp, ..Default::default() };
-    eframe::run_native("ReaSync", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("ReaSync", options, Box::new(move |cc| Ok(Box::new(App::new(cc, lock, first_link)))))
 }
 
 #[cfg(test)]

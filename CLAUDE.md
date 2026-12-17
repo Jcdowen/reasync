@@ -44,8 +44,8 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
     deletes only once it's all sent), project upload, the Update ReaSync section (Upgrade button), and the Discord
     setup.
   - `reasync_discord.py`: a stdlib-only Discord bot (hand-written gateway websocket plus REST) running
-    inside the server. It keeps a forum post per project, handles Request to join → Approve/Deny →
-    Get my invite, `/link`, `/projects`, `/unlink`, and sets the app icon. Each post has a PNG of the
+    inside the server. It keeps a forum post per project with an **Open project** link button,
+    handles `/link`, `/projects`, `/unlink`, and sets the app icon. Each post has a PNG of the
     arrangement (`render_preview`: drawn by hand, a 5x7 font packed by `tools/make_font.py`, waveforms
     cached in `projects/<n>/peaks/`), attached by a multipart PATCH when `preview_key` changes. Also holds `RichPresence`
     (local IPC pipe) used by the bridge.
@@ -81,8 +81,16 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   and download the files from the GitHub release (`fetch_release`); the server still serves files
   for clients on 1.3.5 and older. Tests set `REASYNC_UPDATE_URL` to a local release zip. Users approve updates. Wrong codes are throttled per address
   (`AUTH_FAIL_MAX`), pre-auth lines are capped (`PREAUTH_LIMIT`), received files are capped
-  (`receive_problem`). Codes never appear in Discord
-  channels. The Discord bot token stays on the server.
+  (`receive_problem`). The Discord bot token stays on the server.
+- **Open project links (1.4.6+):** `reasync://open/?p=<project code>&s=<server code>&n=<title>`
+  (`rb.open_link` / `parse_open_link`). Discord buttons only take https, so they go to the GitHub Pages
+  page `docs/open/index.html` (`OPEN_PAGE`) with the query after the `#` (never sent to GitHub), which
+  passes on only p, s and n. The owner chose that anyone who can see the Discord channel may join (the
+  codes are in the button's link); this replaced Request to join. The launcher's helper registers
+  `reasync://` per user (`register_links`, HKCU, every start; not from the temp folder or with
+  `REASYNC_NO_LINKS`). `ReaSync.exe` is single-window (`launcher/src/link.rs`: a lock file; a second
+  one hands its link over in `open_link.txt` and quits); the helper's `open_link` opens a project you
+  have, or the window asks to join first.
 - **Old clients must keep working through an update.** Lessons learned:
   - Launchers before 1.3.0 reject any update containing an unknown file, so the server sends them only
     `LEGACY_LAUNCHER_FILES`.

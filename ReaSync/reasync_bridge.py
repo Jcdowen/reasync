@@ -329,6 +329,43 @@ def format_project_code(text: str) -> str:
     return f"{t[:4]}-{t[4:8]}-{t[8:]}"
 
 
+# "Open project" links (Discord, the dashboard): reasync://open/?p=<project code>&s=<server code>&n=<title>.
+# Discord only takes https links, so its button goes to a small GitHub Pages page that passes the part
+# after the # on to reasync:// (the # part never reaches GitHub). Clicking one opens the launcher.
+OPEN_PAGE = "https://jcdowen.github.io/reasync/open/"
+
+
+def open_link_query(project_code: str, server_code: str = "", name: str = "") -> str:
+    q = [("p", project_code)] + ([("s", server_code)] if server_code else []) + ([("n", name[:80])] if name else [])
+    return urllib.parse.urlencode(q, quote_via=urllib.parse.quote)
+
+
+def open_link(project_code: str, server_code: str = "", name: str = "", web: bool = False) -> str:
+    """reasync://open/?... (web=False), or the https page that opens it (web=True, for Discord)."""
+    q = open_link_query(project_code, server_code, name)
+    return (OPEN_PAGE + "#" + q) if web else ("reasync://open/?" + q)
+
+
+def parse_open_link(url: str) -> dict:
+    """{"project", "server", "name"} from a reasync:// link (or the https page's link). Raises ValueError."""
+    u = urllib.parse.urlsplit(str(url or "").strip()[:2000])
+    if u.scheme.lower() == "reasync" and u.netloc.lower() == "open":
+        query = u.query
+    elif (u.scheme.lower() == "https" and (u._replace(fragment="").geturl().rstrip("/") + "/") == OPEN_PAGE):
+        query = u.fragment
+    else:
+        raise ValueError("that isn't a ReaSync link")
+    q = {k: v[0] for k, v in urllib.parse.parse_qs(query).items() if v}
+    proj = q.get("p", "")
+    if not parse_project_code(proj):
+        raise ValueError("that ReaSync link has no project code in it")
+    srv = q.get("s", "")
+    if srv and not parse_server_code(srv):
+        raise ValueError("that ReaSync link's server code is damaged")
+    name = " ".join(str(q.get("n", "")).split())[:80]
+    return {"project": format_project_code(proj), "server": srv.strip(), "name": name}
+
+
 def server_address(text: str, default_port: int = 0):
     """A server code, or host / host:port -> (host, port)."""
     sc = parse_server_code(text)

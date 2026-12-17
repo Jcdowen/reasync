@@ -85,13 +85,13 @@ Each PC runs the ReaSync script in REAPER, plus a small bridge that the launcher
 
 ## Discord
 
-Connect a bot and every project gets its own post in a forum channel: who's in it right now, its tracks and items, a **Request to join** button, and a picture of the arrangement. The server draws the picture itself and redraws it when the project changes.
+Connect a bot and every project gets its own post in a forum channel: who's in it right now, its tracks and items, a picture of the arrangement, and an **Open project** button. The server draws the picture itself and redraws it when the project changes.
 
 <p align="center">
   <img src="docs/arrangement.png" alt="The arrangement picture on a project's Discord post: tracks with their colours and every item with its waveform" width="900">
 </p>
 
-People link their Discord account with `/link`, requests ping the project's members to approve or deny, and Rich Presence shows what you're working on. Project codes never appear in the channel.
+Click **Open project** and your browser offers to open ReaSync, which joins the project and opens it in REAPER. Anyone who can see the channel can join the projects listed there, so keep it to your friends (or hide a project from Discord). Rich Presence shows what you're working on.
 
 ## The dashboard
 

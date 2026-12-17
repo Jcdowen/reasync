@@ -1557,6 +1557,39 @@ def run_gui(cfg, reaper_path, want_install=False, install_res=None):
 EXE = HERE / "ReaSync.exe"
 
 
+def register_links(exe=None):
+    """Makes reasync:// links (Open project on Discord and the dashboard) open this ReaSync.exe.
+    Per user (HKCU), so no admin rights; done each time the launcher starts, so it follows the install."""
+    exe = Path(exe or EXE)
+    if os.name != "nt" or not exe.is_file() or os.environ.get("REASYNC_NO_LINKS"):   # (tests set it)
+        return False
+    try:   # (a copy in the temp folder - the tests' - never takes the links over)
+        exe.resolve().relative_to(Path(tempfile.gettempdir()).resolve())
+        return False
+    except ValueError:
+        pass
+    import winreg
+    cmd = f'"{exe}" "%1"'
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\reasync") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:ReaSync")
+            winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\reasync\DefaultIcon") as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, f'"{exe}",0')
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\reasync\shell\open\command") as k:
+            try:
+                if winreg.QueryValueEx(k, "")[0] == cmd:
+                    return True
+            except OSError:
+                pass
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, cmd)
+        launcher_log(f"reasync:// links now open {exe}")
+        return True
+    except OSError as e:
+        launcher_log(f"couldn't register reasync:// links: {e}")
+        return False
+
+
 def serve():
     """ReaSync.exe (the launcher window) runs this as a hidden helper: one JSON request per line on stdin,
     {"id", "cmd", "args"}; one answer per line on stdout, {"id", "ok", "result"|"error"}, plus
@@ -1915,6 +1948,15 @@ def serve():
         launcher_log(f"restored \"{proj['name']}\" to {a.get('name')}")
         return {"ok": True}
 
+    def open_link(a, progress):
+        """A reasync:// link was clicked: the project if it's in the list ({"known": True}), or what joining
+        it would take ({"known": False}: the launcher asks first, then calls join and open)."""
+        link = rb.parse_open_link(a.get("url"))
+        proj = next((p for p in cfg["projects"] if p["code"] == link["project"]), None)
+        if proj:
+            return {"known": True, "code": proj["code"], "name": proj["name"]}
+        return {"known": False, "name": link["name"], "text": (link["server"] + " " + link["project"]).strip()}
+
     def is_code(a, progress):
         return looks_like_code(str(a.get("text") or ""))
 
@@ -1924,7 +1966,7 @@ def serve():
             "presence": presence_, "check_update": check_update_, "update": update, "discord_link": link,
             "install": install, "looks_like_code": is_code, "test_server": test_server,
             "transfers": transfers, "restore_points": restore_points, "restore": restore,
-            "backup": backup, "delete": delete}
+            "backup": backup, "delete": delete, "open_link": open_link}
 
     def run(req):
         rid = req.get("id")
@@ -1944,6 +1986,7 @@ def serve():
             send({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
 
     launcher_log(f"helper for ReaSync.exe started (ReaSync {rb.VERSION})")
+    threading.Thread(target=register_links, daemon=True).start()
     for line in sys.stdin:
         try:
             req = json.loads(line)

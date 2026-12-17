@@ -222,9 +222,10 @@ try:
     time.sleep(1)
     posts = calls("POST", "/channels/555/threads")
     titles = [p[2]["name"] for p in posts]
-    check("D3. each project is a post (thread) in the forum channel, its first message with Request to join",
+    def btn(body): return body["components"][0]["components"][0]
+    check("D3. each project is a post (thread) in the forum channel, its first message with an Open project link button",
           titles == ["Energy"] and all(p[2]["message"]["embeds"][0]["title"] == p[2]["name"]
-          and p[2]["message"]["components"][0]["components"][0]["custom_id"].startswith("join:") for p in posts), posts)
+          and btn(p[2]["message"])["style"] == 5 and btn(p[2]["message"])["url"].startswith(rb.OPEN_PAGE + "#") for p in posts), posts)
     check("D3c. a post the bot made but forgot is used again (not made twice); its duplicate is deleted; people's posts are left alone",
           calls("PATCH", "/channels/50/messages/50") and calls("DELETE", "/channels/51") and not calls("DELETE", "/channels/52")
           and "50" in THREADS and "51" not in THREADS and "52" in THREADS, ([c[:2] for c in CALLS if "/channels/5" in c[1]][:12], THREADS))
@@ -233,10 +234,18 @@ try:
     check("D3b. the old message-per-project messages (1.3.0) are removed", calls("DELETE", "/channels/555/messages/777"))
     for p in posts: p[2]["components"] = p[2]["message"]["components"]; p[2]["embeds"] = p[2]["message"]["embeds"]
     tid = {p[2]["name"]: [c for c in THREADS if THREADS[c]["name"] == p[2]["name"] and THREADS[c]["owner"] == "111"][0] for p in posts}
-    allbody = json.dumps([c[2] for c in CALLS if c[2]])
-    check("D4. no project or server codes ever appear in the channel", codeA not in allbody and codeB not in allbody and scode not in allbody)
-    pidA = [p[2]["components"][0]["components"][0]["custom_id"] for p in posts if p[2]["embeds"][0]["title"] == "Hound Dog"][0].split(":")[1]
-    pidB = [p[2]["components"][0]["components"][0]["custom_id"] for p in posts if p[2]["embeds"][0]["title"] == "Energy"][0].split(":")[1]
+    def strip_links(v):   # (everything the bot sent, without the Open project buttons' links)
+        if isinstance(v, dict): return {k: strip_links(x) for k, x in v.items() if k != "url"}
+        if isinstance(v, list): return [strip_links(x) for x in v]
+        return v
+    allbody = json.dumps([strip_links(c[2]) for c in CALLS if c[2]])
+    check("D4. the codes appear nowhere in the channel but in the Open project buttons' links",
+          codeA not in allbody and codeB not in allbody and scode not in allbody)
+    linkA = rb.parse_open_link([btn(p[2])["url"] for p in posts if p[2]["embeds"][0]["title"] == "Hound Dog"][0])
+    linkB = rb.parse_open_link([btn(p[2])["url"] for p in posts if p[2]["embeds"][0]["title"] == "Energy"][0])
+    check("D4b. Open project's link has what the launcher needs to join: that project's code, the server code, the title",
+          linkA == {"project": codeA, "server": scode, "name": "Hound Dog"} and linkB["project"] == codeB, (linkA, linkB))
+    pidA = str(rb.parse_project_code(linkA["project"])[0]); pidB = str(rb.parse_project_code(linkB["project"])[0])
 
     # Alice opens Hound Dog (a real bridge, with Discord on her computer for Rich Presence)
     ad = f"{ROOT}/Alice/ReaSync"; os.makedirs(ad)
@@ -281,47 +290,11 @@ try:
     check("D9. the launcher links it: Alice = @alice_d", rep.get("type") == "ok" and rep.get("user") == "alice_d", rep)
     rep = admin({"action": "discord_link", "code": code, "name": "Mallory"})
     check("D10. ...a code works once", rep.get("type") == "error", rep)
-    # request to join
-    t1 = time.time()
+    # a Request to join button from before 1.4.6 (not yet updated): pointed at Open project
     d_ = interact(3, "2002", "bob_d", {"custom_id": f"join:{pidA}", "component_type": 2})
     r = reply_to(d_)
-    req = [c for c in calls("POST", f"/channels/{tid['Hound Dog']}/messages", t1) if "would like to join" in (c[2] or {}).get("content", "")]
-    check("D11. Bob presses Request to join: Alice gets pinged with Approve / Deny, in the project's thread",
-          req and "<@1001>" in req[0][2]["content"] and "<@2002>" in req[0][2]["content"] and req[0][2]["allowed_mentions"]["users"] == ["1001"]
-          and [b["custom_id"] for b in req[0][2]["components"][0]["components"]] == [f"ok:{pidA}:2002", f"no:{pidA}:2002"], req)
-    check("D12. ...and Bob is told (privately) who was asked", r and r["data"]["flags"] == 64 and "alice_d" in r["data"]["content"], r)
-    d_ = interact(3, "2002", "bob_d", {"custom_id": f"join:{pidA}"})
-    check("D13. asking twice: 'hang on'", "already asked" in (reply_to(d_) or {}).get("data", {}).get("content", ""))
-    d_ = interact(3, "3003", "eve_d", {"custom_id": f"ok:{pidA}:2002"})
-    check("D14. someone who isn't in the project can't approve", "Only the people" in (reply_to(d_) or {}).get("data", {}).get("content", ""))
-    d_ = interact(3, "2002", "bob_d", {"custom_id": f"ok:{pidA}:2002"})
-    check("D15. ...nor can Bob approve himself", "Only the people" in (reply_to(d_) or {}).get("data", {}).get("content", ""))
-    d_ = interact(3, "1001", "alice_d", {"custom_id": f"ok:{pidA}:2002"})
-    r, fu = reply_to(d_), followup_of(d_)
-    check("D16. Alice approves: the request message says so, and Bob is pinged with a 'Get my invite' button",
-          r and r["type"] == 7 and "approved by <@1001>" in r["data"]["content"] and r["data"]["components"] == []
-          and fu and "<@2002>" in fu["content"] and fu["components"][0]["components"][0]["custom_id"] == f"inv:{pidA}:2002", (r, fu))
-    d_ = interact(3, "3003", "eve_d", {"custom_id": f"inv:{pidA}:2002"})
-    r = reply_to(d_)
-    check("D17. someone else pressing Bob's invite button gets nothing", r and codeA not in json.dumps(r) and "someone else" in r["data"]["content"], r)
-    d_ = interact(3, "2002", "bob_d", {"custom_id": f"inv:{pidA}:2002"})
-    r = reply_to(d_)
-    check("D18. Bob gets the invite - only he can see it - and the launcher can read it",
-          r and r["data"]["flags"] == 64 and codeA in r["data"]["content"] and scode in r["data"]["content"]
-          and rb.parse_project_code(r["data"]["content"]) and rb.parse_server_code(r["data"]["content"]), r)
-    # deny, by a server admin, on a project nobody has linked
-    t2 = time.time()
-    d_ = interact(3, "4004", "carl_d", {"custom_id": f"join:{pidB}"})
-    reply_to(d_)
-    req = [c for c in calls("POST", f"/channels/{tid['Energy']}/messages", t2) if "would like to join" in (c[2] or {}).get("content", "")]
-    check("D19. nobody linked in the project: the request says a server admin can answer", req and "server admin" in req[0][2]["content"], req)
-    d_ = interact(3, "5005", "admin_d", {"custom_id": f"no:{pidB}:4004"}, perms=str(0x20))
-    r, fu = reply_to(d_), followup_of(d_)
-    check("D20. a server admin (Manage Server) declines: Carl is told", r and r["type"] == 7 and "declined" in r["data"]["content"]
-          and fu and "<@4004>" in fu["content"] and "wasn't approved" in fu["content"], (r, fu))
-    d_ = interact(3, "1001", "alice_d", {"custom_id": f"join:{pidA}"})
-    r = reply_to(d_)
-    check("D21. Alice (already in it) pressing Request to join just gets the invite again", r and codeA in r["data"]["content"], r)
+    check("D11. an old Request to join button just points to Open project (privately)",
+          r and r["data"]["flags"] == 64 and "Open project" in r["data"]["content"] and codeA not in r["data"]["content"], r)
     d_ = interact(2, "1001", "alice_d", {"name": "projects"})
     r = reply_to(d_)
     check("D22. /projects lists them privately, marking Alice's", r and r["data"]["flags"] == 64 and "Hound Dog" in r["data"]["content"]

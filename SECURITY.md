@@ -14,6 +14,7 @@ ReaSync is made for a group of people who know each other and share a server.
 | Whoever publishes the GitHub releases | The code everyone runs. |
 | Anyone with the **server code** | Create projects on that server, and see how many people are online. |
 | Anyone with a **project code** | Join that project and change it like any other member: edit, delete, send audio files, chat. Each person's changes can be undone per track. |
+| Anyone who can see the **Discord channel** (if the bot is set up) | The same as both codes, for every project listed there: each post's **Open project** button links to the project with its project code and the server code. Hide a project from Discord to keep it out. |
 | Anyone else | Nothing. Wrong codes are refused, logged, and limited to 20 per internet address every 10 minutes. |
 
 ## What's protected

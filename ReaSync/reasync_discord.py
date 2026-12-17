@@ -1,11 +1,10 @@
 """ReaSync <-> Discord.
 
 Server side (DiscordBot, run inside reasync_server.py):
-  - one message per project in a channel you pick: title, LIVE, who's in it, contents, last change,
-    and a "Request to join" button (no codes are ever shown in the channel)
-  - a request pings the project's people (whoever linked their Discord) with Approve / Deny;
-    people with Manage Server can answer too. Approved: the requester gets a private
-    "Get my invite" button (the codes, only visible to them)
+  - one post per project in a forum channel you pick: title, LIVE, who's in it, contents, last change,
+    a picture of the arrangement, and an "Open project" button: a link (through a small GitHub Pages
+    page) to reasync://, which opens the launcher and joins the project. The link has the project's
+    codes in it, so anyone who can see the channel can join (the owner chose this in 1.4.6).
   - /link gives a code to paste into the launcher: that's how the bot knows who's who
 Client side (RichPresence, run by the bridge): "Playing ReaSync - In Hound Dog - Recording".
 
@@ -724,7 +723,7 @@ class DiscordBot:
 
     async def sync_channel(self):
         """Each project is a thread (in a forum channel: a post) whose first message shows the project
-        and has the Request to join button. Requests and answers happen inside that thread.
+        and has the Open project button.
         Only one runs at a time: two at once would each make a post for a new project."""
         lock = self.__dict__.setdefault("_sync_lock", asyncio.Lock())
         if lock.locked():
@@ -761,7 +760,7 @@ class DiscordBot:
         for pid, p in want.items():
             body = {"embeds": [self.project_embed(p)], "allowed_mentions": {"parse": []},
                     "components": [{"type": 1, "components": [
-                        {"type": 2, "style": 1, "label": "Request to join", "custom_id": f"join:{p.id}", "emoji": {"name": "🎛️"}}]}]}
+                        {"type": 2, "style": 5, "label": "Open project", "url": self.open_url(p), "emoji": {"name": "🎛️"}}]}]}
             name = p.name[:95] or f"Project {p.id}"
             h = hashlib.sha1(json.dumps([body, name], sort_keys=True).encode()).hexdigest()
             last = self.posted.get(pid)
@@ -831,7 +830,7 @@ class DiscordBot:
     async def reconcile(self, want):
         """Make our list match what's really in the channel, archived posts included (Discord archives a
         quiet post after a day or so). A post the bot made but never wrote down (it restarted halfway, say)
-        is used again for its project, read from its Request to join button; a second post for a project
+        is used again for its project, read from its button (Open project, or Request to join before 1.4.6); a second post for a project
         is deleted. Posts made by people are never touched."""
         self.reconciled = time.time()
         if not (self.guild_id and self.bot_user):
@@ -861,8 +860,9 @@ class DiscordBot:
             if tid in known:                   # a post we know is never moved to another project
                 continue
             t = mine[tid]
-            # which project is it? its first message's Request to join button says ("join:<number>");
-            # several projects can share a title, so the title is only a fallback
+            # which project is it? its first message's button says: Open project's link has the project
+            # code (its number is in it); before 1.4.6, Request to join was "join:<number>".
+            # Several projects can share a title, so the title is only a fallback
             mid, pid = (tid if self.forum else None), None
             c2, msgs = await self.rest("GET", f"/channels/{tid}/messages?limit=10")
             for m in reversed(msgs or [] if c2 == 200 else []):
@@ -874,6 +874,12 @@ class DiscordBot:
                         cid = str(c.get("custom_id") or "")
                         if cid.startswith("join:"):
                             pid = cid[5:]
+                        elif c.get("url"):
+                            import reasync_bridge as rb
+                            try:
+                                pid = str(rb.parse_project_code(rb.parse_open_link(c["url"])["project"])[0])
+                            except (ValueError, TypeError):
+                                pass
                 break
             if pid is None and names.get(t.get("name")):
                 pid = names[t.get("name")][0]
@@ -923,6 +929,11 @@ class DiscordBot:
         perms = int((inter.get("member") or {}).get("permissions") or 0)
         return uid in self.approvers(p) or bool(perms & MANAGE_GUILD) or bool(perms & 0x8)
 
+    def open_url(self, p):
+        """The Open project button's link (https: Discord takes nothing else; the page opens reasync://)."""
+        import reasync_bridge as rb
+        return rb.open_link(self.srv.code_for(p), self.srv.server_code(), p.name, web=True)
+
     def invite_text(self, p):
         return (f"**{p.name}**\nProject code: `{self.srv.code_for(p)}`\nServer code: `{self.srv.server_code()}`\n\n"
                 "In the ReaSync launcher press **Join with code...** and paste this whole message "
@@ -960,7 +971,7 @@ class DiscordBot:
             self.pending_links[code] = (uid, tag, now + 600)
             await self.ephemeral(inter, f"Your link code: **`{code}`** (works for 10 minutes).\n"
                                         "In the ReaSync launcher press **Link Discord...** and type it in. "
-                                        "Then people can ping you about your projects, and you can approve requests to join them.")
+                                        "Then the bot knows who you are in ReaSync.")
         elif name == "unlink":
             gone = self.links().pop(uid, None)
             self.save()
@@ -981,33 +992,8 @@ class DiscordBot:
         p = self.srv.projects.get(int(pid_s)) if pid_s.isdigit() else None
         if p is None:
             return await self.ephemeral(inter, "That project isn't on the server any more.")
-        if kind == "join":
-            mine = (self.links().get(uid) or {}).get("name", "").lower()
-            if mine and mine in {m.lower() for m in p.members()}:
-                return await self.ephemeral(inter, "You're already in it - here's the invite again:\n\n" + self.invite_text(p))
-            asked = self.requests.get((p.id, uid))
-            if asked and time.time() - asked < 600:
-                return await self.ephemeral(inter, "You've already asked - hang on for an answer.")
-            self.requests[(p.id, uid)] = time.time()
-            appr = [a for a in self.approvers(p) if a != uid]
-            pings = " ".join(f"<@{a}>" for a in appr)
-            body = {"content": (f"{pings} " if pings else "") + f"<@{uid}> would like to join **{p.name}**."
-                    + ("" if appr else "\n(Nobody in it has linked their Discord yet, so a server admin can answer.)"),
-                    "allowed_mentions": {"users": appr[:50]},
-                    "components": [{"type": 1, "components": [
-                        {"type": 2, "style": 3, "label": "Approve", "custom_id": f"ok:{p.id}:{uid}"},
-                        {"type": 2, "style": 4, "label": "Deny", "custom_id": f"no:{p.id}:{uid}"}]}]}
-            where = self.thread_of(p) or self.cfg["channel"]      # (in the project's own thread)
-            code, _ = await self.rest("POST", f"/channels/{where}/messages", body)
-            if code == 400:     # (an archived thread: wake it up)
-                await self.rest("PATCH", f"/channels/{where}", {"archived": False})
-                code, _ = await self.rest("POST", f"/channels/{where}/messages", body)
-            if code not in (200, 201):
-                self.requests.pop((p.id, uid), None)
-                return await self.ephemeral(inter, "Couldn't post your request - try again in a bit.")
-            self.log(f"Discord: {tag} asked to join '{p.name}'")
-            who_txt = ", ".join((self.links()[a].get("user") or "?") for a in appr) or "the server admins"
-            return await self.ephemeral(inter, f"Asked {who_txt}. You'll be pinged here when they answer.")
+        if kind == "join":    # (an old Request to join button that wasn't updated yet)
+            return await self.ephemeral(inter, f"Press **Open project** on **{p.name}**'s post to open it in ReaSync.")
         if kind in ("ok", "no"):
             if not self.may_answer(p, inter):
                 return await self.ephemeral(inter, f"Only the people in **{p.name}** (with their Discord linked) "
@@ -1034,9 +1020,9 @@ class DiscordBot:
             return
         if kind == "inv":
             if uid != who:
-                return await self.ephemeral(inter, "That invite is for someone else - press **Request to join** on the project.")
+                return await self.ephemeral(inter, "That invite is for someone else - press **Open project** on the project's post.")
             if self.approved.get(f"{p.id}:{uid}", 0) < time.time():
-                return await self.ephemeral(inter, "That approval has run out - ask again with **Request to join**.")
+                return await self.ephemeral(inter, "That approval has run out - press **Open project** on the project's post instead.")
             return await self.ephemeral(inter, self.invite_text(p))
 
     # ----- from the launcher -----

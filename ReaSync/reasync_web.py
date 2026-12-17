@@ -590,7 +590,7 @@ main{padding:22px 28px;max-width:1300px;margin:auto}
 h2{font-size:16px;margin:26px 0 10px}
 input{padding:9px 11px;border-radius:8px;border:1px solid #3a3a44;background:#121216;color:#fff;font-size:14px}
 button{padding:9px 14px;border:0;border-radius:8px;background:#34343e;color:#fff;cursor:pointer;font-size:13px}
-button.go{background:#c9352e}button:hover{filter:brightness(1.15)}
+button.go{background:#c9352e}a.open{display:inline-block;margin:0 6px 0 4px;padding:1px 10px;border-radius:6px;background:#c9352e;color:#fff;font-size:12.5px;font-weight:600;text-decoration:none}a.open:hover{filter:brightness(1.15)}button:hover{filter:brightness(1.15)}
 table{width:100%;border-collapse:collapse;background:var(--card);border-radius:12px;overflow:hidden}
 th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--mute);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
@@ -631,8 +631,9 @@ The first person to open the project unpacks it; everyone else gets it from the 
 <div class="mute small" style="margin:-4px 0 8px">It comes from the official GitHub release. The server updates itself, and everyone is offered the new version (each person clicks Update).</div>
 <h2>Discord <span class="small" id="dstate"></span></h2>
 <div class="dcard">
-<div class="small mute" id="dhelp">Each project gets its own thread (a post, in a forum channel) with a <b>Request to join</b> button.
-Requests ping the project's people to approve or deny. People link their Discord with <code>/link</code> and the launcher's <b>Link Discord...</b>.</div>
+<div class="small mute" id="dhelp">Each project gets its own post in a forum channel, with a picture of it and an <b>Open project</b> button.
+The button opens the project in ReaSync, so <b>anyone who can see the channel can join</b> the projects listed there (hide one from Discord to keep it out).
+People link their Discord with <code>/link</code> and the launcher's <b>Link Discord...</b>.</div>
 <details id="dsetup" style="margin:8px 0"><summary class="small">How to set it up (once, about 2 minutes)</summary><ol class="small">
 <li>Go to <b>discord.com/developers/applications</b> &rarr; <b>New Application</b>, call it <i>ReaSync</i>.</li>
 <li><b>Bot</b> page &rarr; <b>Reset Token</b> &rarr; copy the token and paste it below.</li>
@@ -735,6 +736,7 @@ function draw(){if(!S)return;
  $('pcount').textContent='('+S.projects.length+')';
  $('rows').replaceChildren(...ps.map(p=>el('tr',null,
   el('td',null,el('div',null,el('span',{class:'name'},p.name),' ',p.people.length?el('span',{class:'live'},'LIVE'):null,
+     el('a',{class:'open',href:openLink(p),title:'Open it in ReaSync on this PC (your browser asks first)'},'Open'),
      el('button',{class:'link',title:'Rename',onclick:()=>rename(p)},'rename'),
      el('a',{class:'link',href:'/api/download?id='+p.id,title:'Download the whole project folder (audio, history, restore points, chat) as a zip'},'download'),
      el('button',{class:'link',title:'Delete this project (kept on the server in projects-deleted)',onclick:()=>del(p)},'delete'),
@@ -777,6 +779,8 @@ function drawConns(){const cs=S.connections||[];$('ccount').textContent='('+cs.l
   el('td',null,xf(c.receiving,'\u2193'),xf(c.sending,'\u2191'),(!c.receiving&&!c.sending)?el('span',{class:'mute small'},'–'):null));})
   :[el('tr',null,el('td',{colspan:7,class:'mute'},'Nobody connected right now'))]));}
 async function load(){try{S=await api('/api/stats');draw();drawConns();drawDiscord();}catch(e){}}
+function openLink(p){const q=new URLSearchParams();q.set('p',p.code);if(S.server_code)q.set('s',S.server_code);q.set('n',p.name.slice(0,80));
+ return 'reasync://open/?'+q.toString().replace(/\+/g,'%20');}
 function vnum(v){return String(v||'0').split('.').map(Number);}
 function newer(a,b){a=vnum(a);b=vnum(b);for(let i=0;i<Math.max(a.length,b.length);i++){if((a[i]||0)!==(b[i]||0))return (a[i]||0)>(b[i]||0);}return false;}
 let LATEST=null;

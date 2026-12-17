@@ -77,7 +77,7 @@
     <rect width="208" height="96" rx="10" fill="#1e1e24" stroke="#5865f2"/>
     <text x="16" y="30" font-size="14" font-weight="600" fill="#e8e8ec">Discord</text>
     <text x="16" y="54" font-size="12.5" fill="#9a9aa6">a post per project with</text>
-    <text x="16" y="71" font-size="12.5" fill="#9a9aa6">a picture of it, Request</text>
-    <text x="16" y="88" font-size="12.5" fill="#9a9aa6">to join, Rich Presence</text>
+    <text x="16" y="71" font-size="12.5" fill="#9a9aa6">a picture of it, Open</text>
+    <text x="16" y="88" font-size="12.5" fill="#9a9aa6">project, Rich Presence</text>
   </g>
 </svg>
