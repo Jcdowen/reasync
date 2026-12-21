@@ -46,7 +46,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.7"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.4.8"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 
@@ -665,6 +665,23 @@ def update_url(version) -> str:
     return (os.environ.get("REASYNC_UPDATE_URL") or UPDATE_URL).format(repo=UPDATE_REPO, version=v)
 
 
+def windows_download(url, limit, timeout=300) -> bytes:
+    """Download over HTTPS with Windows' own curl.exe. It checks certificates just as strictly as Python,
+    but the way Windows does: Windows only stores a root certificate once one of its own programs needs it,
+    and fetches it then. Python only sees the ones already stored, so on some PCs it can't check GitHub's."""
+    curl = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "curl.exe"
+    r = subprocess.run([str(curl), "-q", "--silent", "--show-error", "--fail", "--location", "--max-redirs", "5",
+                        "--proto", "=https", "--proto-redir", "=https", "--max-filesize", str(limit),
+                        "--connect-timeout", "20", "--max-time", str(timeout),
+                        "--user-agent", f"ReaSync/{VERSION} updater", "--url", url],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout + 15,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if r.returncode:
+        err = r.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise ConnectionError(err[0][:300] if err else f"curl error {r.returncode}")
+    return r.stdout
+
+
 def fetch_release(version, wanted=None) -> dict:
     """Download ReaSync <version>'s client zip from its GitHub release and return {name: bytes} for
     ReaSync's own files in it (UPDATE_FILES), after checking it really is that version."""
@@ -683,7 +700,15 @@ def fetch_release(version, wanted=None) -> dict:
         raise ConnectionError(f"GitHub has no ReaSync {version} release ({e.code})" if e.code == 404
                               else f"GitHub said {e.code}") from None
     except (urllib.error.URLError, OSError) as e:
-        raise ConnectionError(f"couldn't reach GitHub: {getattr(e, 'reason', e)}") from None
+        why = getattr(e, "reason", e)
+        if not (os.name == "nt" and official and isinstance(why, ssl.SSLCertVerificationError)):
+            raise ConnectionError(f"couldn't reach GitHub: {why}") from None
+        log(f"Python couldn't check GitHub's certificate ({why}); downloading with Windows instead")
+        try:
+            data = windows_download(url, MAX_UPDATE_DOWNLOAD)
+        except (OSError, subprocess.SubprocessError) as e2:   # (ConnectionError is an OSError)
+            raise ConnectionError("couldn't check GitHub's certificate. Check that this PC's date and time are right, "
+                                  f"then try again. ({why}; Windows: {e2})") from None
     if len(data) > MAX_UPDATE_DOWNLOAD:
         raise ValueError("the download is too big")
     try:

@@ -78,7 +78,8 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   secret before a client accepts an update, and the update offer (version, build, file list with sha256) is
   signed for that connection with `update_sig` (`sig_server` with the server secret, `sig` with the project
   secret); clients refuse unsigned offers. Since 1.3.6 clients take only the version from the server
-  and download the files from the GitHub release (`fetch_release`); the server still serves files
+  and download the files from the GitHub release (`fetch_release`; when Python can't verify GitHub's certificate on
+  Windows, `windows_download` uses System32's curl.exe, never an unchecked connection); the server still serves files
   for clients on 1.3.5 and older. Tests set `REASYNC_UPDATE_URL` to a local release zip. Users approve updates. Wrong codes are throttled per address
   (`AUTH_FAIL_MAX`), pre-auth lines are capped (`PREAUTH_LIMIT`), received files are capped
   (`receive_problem`). The Discord bot token stays on the server.

@@ -104,6 +104,27 @@ except Exception as e:
     except ConnectionError as e:
         missing = True
     check("LU12. a version with no release can't be installed", missing)
+    # a PC whose Windows hasn't stored GitHub's root certificate yet: Python can't check it, Windows can
+    import ssl, urllib.error
+    from unittest import mock
+    zip99 = open(f"{ROOT}/releases/ReaSync-9.9-client.zip", "rb").read()
+    bad_cert = urllib.error.URLError(ssl.SSLCertVerificationError("unable to get issuer certificate"))
+    def fetch(error, os_name, windows):
+        env = {k: v for k, v in os.environ.items() if k != "REASYNC_UPDATE_URL"}
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(rb.os, "name", os_name), \
+             mock.patch.object(rb.urllib.request, "urlopen", side_effect=error), \
+             mock.patch.object(rb, "windows_download", side_effect=windows) as w:
+            try:
+                return rb.fetch_release("9.9", ["reasync_bridge.py"]), w.call_count
+            except ConnectionError as e:
+                return str(e), w.call_count
+    got, n = fetch(bad_cert, "nt", lambda url, limit: zip99)
+    check("LU13. Python can't check GitHub's certificate: Windows downloads the update", n == 1 and "reasync_bridge.py" in got, got)
+    got, n = fetch(bad_cert, "nt", ConnectionError("untrusted root"))
+    check("LU14. Windows doesn't trust it either: refused, with a plain message",
+          n == 1 and "date and time" in got and "untrusted root" in got, got)
+    others = [fetch(bad_cert, "posix", lambda url, limit: zip99), fetch(urllib.error.URLError(OSError("offline")), "nt", lambda url, limit: zip99)]
+    check("LU15. only for certificate trouble, and only on Windows", all(n == 0 and "couldn't reach GitHub" in m for m, n in others), others)
     # never older
     info_same = LA.check_update(dict(cfg)) if False else None
     for fn in ("reasync_bridge.py",):

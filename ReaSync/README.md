@@ -281,7 +281,7 @@ People get updates in two places:
 - **The launcher window:** *Update available: ReaSync 1.x* with an **Update now** button. It checks when it opens, every 10 minutes, and when you click **Check for updates**. This works even if ReaSync in REAPER can't start. If ReaSync is running in REAPER, it restarts on the new version and your project stays open.
 - **The ReaSync window in REAPER:** **Update & restart**.
 
-**The files always come from GitHub, never from the server.** The server only tells everyone which version it's on (signed, so nobody in between can change it). Each PC then downloads that version's official release from GitHub over HTTPS, takes only ReaSync's own files out of it, and checks that it really is that version. So the release must be on GitHub before anyone can update. Updates only ever go to a higher version number. Old files are kept in `.reasync_backup`. In Program Files, Windows asks for permission.
+**The files always come from GitHub, never from the server.** The server only tells everyone which version it's on (signed, so nobody in between can change it). Each PC then downloads that version's official release from GitHub over HTTPS, takes only ReaSync's own files out of it, and checks that it really is that version. So the release must be on GitHub before anyone can update. If Python on your PC can't check GitHub's certificate (*certificate verify failed*), ReaSync downloads it with Windows' own curl instead, which checks it too. Updates only ever go to a higher version number. Old files are kept in `.reasync_backup`. In Program Files, Windows asks for permission.
 
 ---
 

@@ -1,6 +1,6 @@
 [package]
 name = "reasync-launcher"
-version = "1.4.7"
+version = "1.4.8"
 edition = "2021"
 description = "The ReaSync launcher window (ReaSync.exe). The logic stays in reasync_launcher.py, run as a helper."
 publish = false
