@@ -176,6 +176,8 @@ M.theme = theme
 M.reloads = 0
 local function fxl(tr) tr.fx = tr.fx or {}; return tr.fx end
 function r.TrackFX_GetCount(tr) return #fxl(tr) end
+local master = { name = "MASTER" }
+function r.GetMasterTrack(_) return master end
 -- plugins "installed" in this mock REAPER (M.installed can remove some to test a missing one)
 M.stock = { ["VST: ReaEQ (Cockos)"] = { ident = "C:/Program Files/REAPER/Plugins/FX/reaeq.dll", n = 6 },
             ["VST: ReaComp (Cockos)"] = { ident = "C:/Program Files/REAPER/Plugins/FX/reacomp.dll", n = 5 },

@@ -9,7 +9,8 @@
 --         project tempo/time signature, time selection, loop points and the
 --         repeat button, play/stop and edit cursor. Any number of people can
 --         join one host; the host relays everything.
--- Not synced: FX/plugins, envelopes/automation, routing/sends, take FX,
+-- Synced plugins: REAPER's own ones and TONE3000 (see FXS).
+-- Not synced: other plugins, envelopes/automation, routing/sends, take FX,
 --             multiple takes (only the active take), selection.
 --
 -- Shared audio lives in Documents/REAPER Media/ReaSync Shared/<session>/.
@@ -19,7 +20,7 @@
 local r = reaper
 local K = {}   -- constants
 local open_panel
-local VERSION = "1.4.8"   -- must match reasync_bridge.py
+local VERSION = "1.4.9"   -- must match reasync_bridge.py
 
 ---------------------------------------------------------------------------
 -- Paths (must match the bridge's --dir; default is <REAPER resource>/ReaSync)
@@ -584,8 +585,334 @@ end
 
 -- Plugin sync: REAPER's own plugins (the Cockos VSTs and the JS effects that come with REAPER).
 -- Each track's chain of those (order, on/off, every knob) is part of the track and synced.
+-- TONE3000 is synced too, with its chain and models (FXS.T3K).
 -- Any other plugin stays on your computer only, and ReaSync's own switch is never synced.
 local FXS = { every = 0.3, next_at = 0, missing = {}, phantom = {} }
+do
+-- TONE3000 (NAM amp models). Most of what it does isn't knobs: the chain of blocks, their settings and the
+-- models live in its saved state (a JUCE ValueTree, up to several MB with the models inside). So:
+--  * knobs go live, by name (pm);
+--  * the rest of the state goes along (s) once it has been still for a moment, without its big parts
+--    (the models): each of those is a file in "ReaSync Plugins", named after what's in it,
+--    sent once like audio is, and put back in place on the other side (f = where each one goes).
+-- KEY is a name no REAPER can find, on purpose: a ReaSync without this code then treats it as a plugin that
+-- isn't installed, and keeps it for everyone. Never change it.
+FXS.T3K = { KEY = "TONE3000 (needs ReaSync 1.4.9 or newer)", ADD = "VST3: TONE3000 (TONE3000)", DIR = "ReaSync Plugins",
+            BIG = 32768, STILL = 0.8, SETTLE = 3, fx = {}, names = {}, enc = {}, enc_n = 0,
+            MINE = { editorScale = true, editorStretch = true, editorExtraHeight = true } }   -- my window size stays mine
+local E2 = {}   -- 12 bits -> two base64 characters
+for i = 0, 63 do for j = 0, 63 do E2[i << 6 | j] = B64E[i] .. B64E[j] end end
+function FXS.T3K.b64(d)   -- several times quicker than b64enc (these are megabytes); #d must be a multiple of 3
+  local out, n, fast, unpack = {}, 0, #d - #d % 12, string.unpack
+  for i = 1, fast, 12 do
+    local a, b, c, e = unpack(">I3I3I3I3", d, i)
+    n = n + 1
+    out[n] = E2[a >> 12] .. E2[a & 4095] .. E2[b >> 12] .. E2[b & 4095] .. E2[c >> 12] .. E2[c & 4095] .. E2[e >> 12] .. E2[e & 4095]
+  end
+  out[n + 1] = b64enc(d:sub(fast + 1))
+  return table.concat(out)
+end
+function FXS.T3K.dec(s)   -- and quicker than b64dec, for clean base64 whose length is a multiple of 4
+  local out, n, fast = {}, 0, math.max(0, #s - 4 - (#s - 4) % 16)
+  local D, byte, pack = B64D, string.byte, string.pack
+  for i = 1, fast, 16 do
+    local a, b, c, d, e, f, g, h, k, l, m, o, p, q, t, u = byte(s, i, i + 15)
+    n = n + 1
+    out[n] = pack(">I3I3I3I3", D[a] << 18 | D[b] << 12 | D[c] << 6 | D[d], D[e] << 18 | D[f] << 12 | D[g] << 6 | D[h],
+                  D[k] << 18 | D[l] << 12 | D[m] << 6 | D[o], D[p] << 18 | D[q] << 12 | D[t] << 6 | D[u])
+  end
+  out[n + 1] = b64dec(s:sub(fast + 1))
+  return table.concat(out)
+end
+function FXS.T3K.bytes(b, from, len)   -- bytes [from, from+len) of what base64 string b holds, decoding only those
+  if len <= 0 then return "" end
+  local g = from // 3
+  local d = FXS.T3K.dec(b:sub(g * 4 + 1, ((from + len - 1) // 3 + 1) * 4))
+  return d:sub(from - g * 3 + 1, from - g * 3 + len)
+end
+function FXS.T3K.hash(d)   -- 128 bits, to name files after their contents
+  local h1, h2, n = 0x243F6A8885A308D3 ~ #d, 0x13198A2E03707344, #d
+  local p = d .. string.rep("\0", -n % 16)
+  for i = 1, #p, 16 do
+    local a, b = string.unpack("<i8i8", p, i)
+    h1 = (h1 ~ a) * 0x100000001B3; h1 = h1 ~ (h1 >> 29)
+    h2 = (h2 ~ b ~ h1) * 0x5851F42D4C957F2D; h2 = h2 ~ (h2 >> 32)
+  end
+  h1 = (h1 ~ h2) * 0x100000001B3; h1 = h1 ~ (h1 >> 31)
+  return string.format("%016x%016x", h1, h2)
+end
+-- Split a state: lit = the small parts in order, big = the large ones, mine = my window size,
+-- c = what identifies this setup (leaving out the knobs and the window size).
+function FXS.T3K.split(b)
+  local T = FXS.T3K
+  local n = #b // 4 * 3 - #b:match("=*$")
+  local wat, win = 0, ""
+  local function get(at, len)
+    if at < 0 or len < 0 or at + len > n then error("cut short") end
+    if at < wat or at + len > wat + #win then wat = at; win = T.bytes(b, at, math.min(math.max(len, 3072), n - at)) end
+    return win:sub(at - wat + 1, at - wat + len)
+  end
+  local pos = (get(0, math.min(n, 64)):find("T3KB", 1, true) or error("not a TONE3000 state")) + 3
+  local cuts, skips, mine, big = {}, {}, {}, {}
+  local function cstr()
+    local e = get(pos, math.min(256, n - pos)):find("\0", 1, true) or error("odd name")
+    local s = get(pos, e - 1); pos = pos + e
+    return s
+  end
+  local function int()   -- (JUCE's compressed int: how many bytes, then those)
+    local k = get(pos, 1):byte()
+    if k == 0 then pos = pos + 1; return 0 end
+    if k > 4 then error("odd number") end
+    local v = string.unpack("<I" .. k, get(pos + 1, k)); pos = pos + 1 + k
+    return v
+  end
+  local function tree(depth)
+    if depth > 40 then error("too deep") end
+    local start = pos
+    local kind = cstr()
+    for _ = 1, int() do
+      local name = cstr()
+      local len = int()
+      get(pos + len, 0)
+      if len >= T.BIG then cuts[#cuts + 1] = { pos, len }
+      elseif depth == 1 and T.MINE[name] then
+        mine[name] = { pos, len }; skips[#skips + 1] = { pos, len }
+      end
+      pos = pos + len
+    end
+    for _ = 1, int() do tree(depth + 1) end
+    if kind == "PARAMETERS" then skips[#skips + 1] = { start, pos - start } end
+  end
+  tree(1)
+  local lit, id, at, lat, moved = {}, {}, 0, 0, {}
+  cuts[#cuts + 1] = { n, 0 }
+  table.sort(skips, function(x, y) return x[1] < y[1] end)
+  for _, c in ipairs(cuts) do
+    local piece = T.bytes(b, at, c[1] - at)
+    lit[#lit + 1] = piece
+    local p = at
+    for _, s in ipairs(skips) do
+      if s[1] >= at and s[1] + s[2] <= c[1] then
+        id[#id + 1] = piece:sub(p - at + 1, s[1] - at); p = s[1] + s[2]
+      end
+    end
+    id[#id + 1] = piece:sub(p - at + 1)
+    for name, m in pairs(mine) do if m[1] >= at and m[1] < c[1] then moved[name] = { lat + m[1] - at, m[2] } end end
+    lat = lat + #piece
+    if c[2] > 0 then
+      -- (the same model comes by on every change: remember it by its base64, so it's decoded once)
+      local g1, g2 = c[1] // 3 * 4, ((c[1] + c[2] - 1) // 3 + 1) * 4
+      local key = c[1] % 3 .. ":" .. c[2] .. ":" .. b:sub(g1 + 1, g2)
+      local nm = T.names[key]
+      if not nm then
+        local d = T.bytes(b, c[1], c[2])
+        nm = "t3k-" .. T.hash(d) .. ".bin"
+        T.names_n = (T.names_n or 0) + 1
+        if T.names_n > 60 then T.names, T.names_n = {}, 1 end
+        T.names[key] = nm
+        big[#big + 1] = { n = nm, at = lat, z = c[2], data = d }
+      else big[#big + 1] = { n = nm, at = lat, z = c[2], from = c[1] } end
+      id[#id + 1] = nm
+    end
+    at = c[1] + c[2]
+  end
+  return { lit = table.concat(lit), big = big, mine = moved, c = T.hash(table.concat(id, "\1")) }
+end
+function FXS.T3K.file(name)   -- where a model file is on this computer (nil: not here)
+  if type(name) ~= "string" or not name:match("^t3k%-%x+%.bin$") or not media_dir then return nil end
+  for _, p in ipairs({ media_dir .. "/" .. FXS.T3K.DIR .. "/" .. name, media_dir .. "/" .. name }) do
+    if r.file_exists(p) then return p end
+  end
+end
+function FXS.T3K.keep_files(b, sp)   -- write the models of a state of mine where the bridge can send them
+  if not session_known() or not media_dir then return false end
+  local dir = media_dir .. "/" .. FXS.T3K.DIR
+  for _, f in ipairs(sp.big) do
+    local p = FXS.T3K.file(f.n)
+    if not p or file_size(p) ~= f.z then
+      r.RecursiveCreateDirectory(dir, 0)
+      if not write_atomic(dir .. "/" .. f.n, f.data or FXS.T3K.bytes(b, f.from, f.z)) then return false end
+    end
+  end
+  return true
+end
+-- Put a state back together as base64. Returns nil and the missing files' names if some aren't here yet.
+function FXS.T3K.join(e, own)
+  local T = FXS.T3K
+  local missing, files = {}, {}
+  for i, f in ipairs(e.f or {}) do
+    local p = T.file(f.n)
+    if not p or file_size(p) ~= f.z then missing[#missing + 1] = f.n else files[i] = p end
+  end
+  if #missing > 0 then return nil, missing end
+  local lit = b64dec(e.s)
+  for name, m in pairs(e.w or {}) do   -- my own window size
+    local o = own and own.mine[name]
+    if o and T.MINE[name] and o[2] == m[2] and m[1] >= 0 and m[1] + m[2] <= #lit then
+      lit = lit:sub(1, m[1]) .. own.lit:sub(o[1] + 1, o[1] + o[2]) .. lit:sub(m[1] + m[2] + 1)
+    end
+  end
+  local out, carry, at, total = {}, "", 0, 0
+  local function add(d, key)   -- base64 goes by 3 bytes, so what's left over waits for the next part
+    local lead = -#carry % 3
+    if #d < lead then carry = carry .. d; return end
+    local head = carry .. d:sub(1, lead)
+    if head ~= "" then out[#out + 1] = b64enc(head) end
+    local whole = (#d - lead) // 3 * 3
+    local k = key and key .. ":" .. lead
+    local x = k and T.enc[k]
+    if not x then
+      x = T.b64(d:sub(lead + 1, lead + whole))
+      if k then
+        T.enc_n = T.enc_n + 1
+        if T.enc_n > 40 then T.enc, T.enc_n = {}, 1 end
+        T.enc[k] = x
+      end
+    end
+    out[#out + 1] = x
+    carry = d:sub(lead + whole + 1)
+  end
+  for i, f in ipairs(e.f or {}) do
+    if type(f.at) ~= "number" or f.at < at or f.at > #lit then error("odd state") end
+    add(lit:sub(at + 1, f.at)); at = f.at
+    add(read_file(files[i]) or "", f.n)
+  end
+  add(lit:sub(at + 1))
+  if carry ~= "" then out[#out + 1] = b64enc(carry) end
+  return table.concat(out)
+end
+function FXS.T3K.knobs(tr, i)   -- its own knobs by name (not the hundreds of MIDI ones, nor the preset switch)
+  local T = FXS.T3K
+  local n = r.TrackFX_GetNumParams(tr, i)
+  if not T.list or T.list_n ~= n then
+    T.list, T.list_n = {}, n
+    for k = 0, n - 1 do
+      local _, nm = r.TrackFX_GetParamName(tr, i, k, "")
+      if (nm or ""):find("^MIDI CC") then break end
+      if (nm or "") ~= "" and nm ~= "Program" and nm ~= "Bypass" then T.list[#T.list + 1] = { k, nm } end
+    end
+  end
+  return T.list
+end
+function FXS.T3K.levels(tr, i)
+  local pm = {}
+  for _, k in ipairs(FXS.T3K.knobs(tr, i)) do
+    pm[k[2]] = math.floor(r.TrackFX_GetParamNormalized(tr, i, k[1]) * 1e6 + 0.5) / 1e6
+  end
+  return pm
+end
+function FXS.T3K.set_levels(tr, i, pm)
+  for _, k in ipairs(FXS.T3K.knobs(tr, i)) do
+    local v = pm[k[2]]
+    if type(v) == "number" and math.abs(r.TrackFX_GetParamNormalized(tr, i, k[1]) - v) > 2e-6 then
+      r.TrackFX_SetParamNormalized(tr, i, k[1], v)
+    end
+  end
+end
+function FXS.T3K.read(tr, i, x)   -- the state now (x.b), split (x.sp); false if it can't be had
+  local ok, b = r.TrackFX_GetNamedConfigParm(tr, i, "vst_chunk")
+  if not ok or (b or "") == "" then return false end
+  if b ~= x.b then
+    local good, sp = pcall(FXS.T3K.split, b)
+    if not good then
+      if not FXS.T3K.odd then rlog("ERROR TONE3000's settings can't be read (%s) - only its knobs sync", tostring(sp)) end
+      FXS.T3K.odd = true
+      return false
+    end
+    x.b, x.sp = b, sp
+  end
+  return true
+end
+function FXS.T3K.snap(tr, i)
+  local T, now = FXS.T3K, r.time_precise()
+  local g = r.TrackFX_GetFXGUID(tr, i) or ""
+  local x = T.fx[g] or {}
+  T.fx[g] = x
+  local pm = T.levels(tr, i)
+  local pk = json.encode(pm)
+  -- reading the state takes a few ms, so only look when it may have changed
+  if not x.want and (not x.st or x.cand or pk ~= x.pk or now >= (x.next_at or 0) or r.TrackFX_GetOpen(tr, i)) then
+    x.next_at = now + 2
+    if T.read(tr, i, x) then
+      local c = x.sp.c
+      if x.got and (c == x.got or (now < (x.settle or 0) and not r.TrackFX_GetOpen(tr, i))) then
+        x.got, x.cand = c, nil      -- what the plugin made of someone else's state: not an edit of mine
+      elseif x.st and c == x.st.c then x.cand, x.got = nil, nil
+      elseif x.st and x.cand ~= c then x.cand, x.cand_at = c, now
+      elseif not x.st or now - x.cand_at >= T.STILL then
+        if T.keep_files(x.b, x.sp) then
+          local f = json.array({})
+          for k, y in ipairs(x.sp.big) do f[k] = { n = y.n, at = y.at, z = y.z } end
+          x.st = { c = c, s = b64enc(x.sp.lit), f = f, w = x.sp.mine }
+          x.cand, x.got = nil, nil
+        end
+      end
+    end
+  end
+  x.pk = pk
+  local st_ = x.want or x.st or {}
+  return { k = T.KEY, on = r.TrackFX_GetEnabled(tr, i) and true or false, pm = pm, c = st_.c, s = st_.s, f = st_.f, w = st_.w }
+end
+function FXS.T3K.apply(tr, i, e)
+  local T, now = FXS.T3K, r.time_precise()
+  local g = r.TrackFX_GetFXGUID(tr, i) or ""
+  local x = T.fx[g] or {}
+  T.fx[g] = x
+  local pm = type(e.pm) == "table" and e.pm or {}
+  if type(e.c) == "string" and type(e.s) == "string" then
+    local st_ = { c = e.c, s = e.s, f = e.f, w = e.w }
+    x.want = nil
+    local readable = T.read(tr, i, x)
+    if readable and (x.sp.c == e.c or (x.got == x.sp.c and x.st and x.st.c == e.c)) then x.st, x.cand = st_, nil
+    else
+      local ok, b, missing = pcall(T.join, e, readable and x.sp or nil)
+      if not ok then rlog("ERROR TONE3000 settings from someone else can't be used: %s", tostring(b)); x.st = st_
+      elseif not b then x.want, x.missing = st_, missing     -- its models are on their way (T3K.retry)
+      else
+        r.TrackFX_SetNamedConfigParm(tr, i, "vst_chunk", b)
+        x.st, x.cand, x.b, x.settle, x.got = st_, nil, nil, now + T.SETTLE, nil
+        if T.read(tr, i, x) then
+          x.got = x.sp.c
+          if x.got ~= e.c then rlog("TONE3000 didn't take those settings as they are (is it up to date here?)") end
+        end
+      end
+      if ok and not b then rlog("TONE3000: waiting for %d model file(s)", #missing) end
+    end
+  end
+  T.set_levels(tr, i, pm)
+end
+function FXS.T3K.retry(missing, waiting)   -- (with the audio files) load settings whose models have arrived
+  local T, any = FXS.T3K, false
+  for _, x in pairs(T.fx) do any = any or x.want ~= nil end
+  if not any then return 0 end
+  local done, here = 0, {}
+  for t = 0, r.CountTracks(0) - 1 do
+    local tr = r.GetTrack(0, t)
+    for _, c in ipairs(FXS.chain(tr)) do
+      local g = c.key == T.KEY and r.TrackFX_GetFXGUID(tr, c.idx) or nil
+      local x = g and T.fx[g]
+      if x and x.want then
+        here[g] = true
+        local miss = {}
+        for _, f in ipairs(x.want.f or {}) do
+          local p = T.file(f.n)
+          if not p or file_size(p) ~= f.z then miss[#miss + 1] = f.n end
+        end
+        if #miss == 0 then
+          local e = x.want
+          T.apply(tr, c.idx, { c = e.c, s = e.s, f = e.f, w = e.w, pm = T.levels(tr, c.idx) })
+          done = done + 1
+        else
+          for _, n in ipairs(miss) do missing[n] = true end
+          waiting[r.GetTrackGUID(tr)] = true
+        end
+      end
+    end
+  end
+  for g, x in pairs(T.fx) do if x.want and not here[g] then T.fx[g] = nil end end   -- (deleted meanwhile)
+  return done
+end
+end
 function FXS.info(tr, i)
   local _, ident = r.TrackFX_GetNamedConfigParm(tr, i, "fx_ident")
   local okn, name = r.TrackFX_GetNamedConfigParm(tr, i, "fx_name")
@@ -593,6 +920,7 @@ function FXS.info(tr, i)
   ident, name = ident or "", name or ""
   if ident:lower():find("reasync_rehearsal", 1, true) or name:find("ReaSync", 1, true) then return nil end
   if name:match("^VST3?i?: .*%(Cockos%)$") then return name end                       -- ReaEQ, ReaComp, ...
+  if name:sub(1, #FXS.T3K.ADD) == FXS.T3K.ADD then return FXS.T3K.KEY end
   if name:match("^JS: ") and ident ~= "" and not ident:find("^ReaSync") then         -- JS effects
     return "JS:" .. ident:gsub("\\", "/")
   end
@@ -609,11 +937,14 @@ end
 function FXS.snap(tr, g)
   local out = json.array({})
   for _, c in ipairs(FXS.chain(tr)) do
-    local p = json.array({})
-    for k = 0, r.TrackFX_GetNumParams(tr, c.idx) - 1 do
-      p[#p + 1] = math.floor(r.TrackFX_GetParamNormalized(tr, c.idx, k) * 1e6 + 0.5) / 1e6
+    if c.key == FXS.T3K.KEY then out[#out + 1] = FXS.T3K.snap(tr, c.idx)
+    else
+      local p = json.array({})
+      for k = 0, r.TrackFX_GetNumParams(tr, c.idx) - 1 do
+        p[#p + 1] = math.floor(r.TrackFX_GetParamNormalized(tr, c.idx, k) * 1e6 + 0.5) / 1e6
+      end
+      out[#out + 1] = { k = c.key, on = r.TrackFX_GetEnabled(tr, c.idx) and true or false, p = p }
     end
-    out[#out + 1] = { k = c.key, on = r.TrackFX_GetEnabled(tr, c.idx) and true or false, p = p }
   end
   -- plugins someone else has that aren't installed here: keep reporting them, so we never remove them
   for _, ph in ipairs(FXS.phantom[g] or {}) do table.insert(out, math.min(ph.pos, #out + 1), ph.entry) end
@@ -633,14 +964,14 @@ function FXS.apply(tr, g, want)
         r.TrackFX_CopyToTrack(tr, cur[found].idx, tr, dest, true)
         placed = dest
       else
-        local add = entry.k:match("^JS:") and entry.k or entry.k
+        local add = entry.k == FXS.T3K.KEY and FXS.T3K.ADD or entry.k
         local n = r.TrackFX_AddByName(tr, add, false, -1000 - dest)
         if n >= 0 then
           placed = n
           r.TrackFX_Show(tr, n, 2); r.TrackFX_SetOpen(tr, n, false)   -- no pop-up window
         else
           phantom[#phantom + 1] = { pos = w, entry = entry }
-          if not FXS.missing[entry.k] then rlog("plugin not installed here: %s", entry.k) end
+          if not FXS.missing[entry.k] then rlog("plugin not installed here: %s", add) end
           FXS.missing[entry.k] = true
         end
       end
@@ -648,6 +979,7 @@ function FXS.apply(tr, g, want)
     if placed then
       ci = ci + 1
       if r.TrackFX_GetEnabled(tr, placed) ~= (entry.on ~= false) then r.TrackFX_SetEnabled(tr, placed, entry.on ~= false) end
+      if entry.k == FXS.T3K.KEY then FXS.T3K.apply(tr, placed, entry) end
       local n = math.min(#(entry.p or {}), r.TrackFX_GetNumParams(tr, placed))
       for k = 1, n do
         local v = entry.p[k]
@@ -2503,6 +2835,13 @@ function K.retry_missing_media(now)
     end
   end
   ui.proxies = proxies
+  if not ui.paused then
+    local done = FXS.T3K.retry(missing, waiting_tracks)
+    if done > 0 then
+      ui.msg = "TONE3000's models arrived"
+      rlog("loaded %d TONE3000 setup(s): the models arrived", done)
+    end
+  end
   if attached > 0 then
     r.PreventUIRefresh(-1)
     r.Main_OnCommand(40047, 0)
@@ -2630,6 +2969,7 @@ local function sync_step(now)
                             sync.xfer and (sync.xfer.pct // 10) or 0, pres.reh })
   if key ~= last_pres_key or now - pres_sent_at > 1 then
     last_pres_key, pres_sent_at = key, now
+    pres.plug = K.plugins_used(now)
     ops[#ops + 1] = pres
   end
 
@@ -2640,6 +2980,30 @@ end
 -- UI
 ---------------------------------------------------------------------------
 local last_cap = 0
+
+-- The names of the plugins this copy uses, for "Plugins used in song" in the launcher (only the names).
+-- Sent when they change, and now and then (the server may have been updated or restarted meanwhile).
+function K.plugins_used(now)
+  if now < (timers.next_plug or 0) then return nil end
+  timers.next_plug = now + 5
+  local seen, l = {}, json.array({})
+  for t = -1, r.CountTracks(0) - 1 do
+    local tr = t < 0 and r.GetMasterTrack(0) or r.GetTrack(0, t)
+    for i = 0, tr and r.TrackFX_GetCount(tr) - 1 or -1 do
+      local _, ident = r.TrackFX_GetNamedConfigParm(tr, i, "fx_ident")
+      local ok, n = r.TrackFX_GetNamedConfigParm(tr, i, "fx_name")
+      if not ok or (n or "") == "" then _, n = r.TrackFX_GetFXName(tr, i, "") end
+      n = n or ""
+      if n:match("^JS: ") and (ident or "") ~= "" then n = "JS:" .. ident:gsub("\\", "/") end
+      if n ~= "" and not seen[n] and not n:lower():find("reasync", 1, true) then seen[n] = true; l[#l + 1] = n end
+    end
+  end
+  table.sort(l)
+  local key = json.encode(l)
+  if key == timers.plug_key and now < (timers.plug_again or 0) then return nil end
+  timers.plug_key, timers.plug_again = key, now + 60
+  return l
+end
 
 function K.status_text()
   if not st or (os.time() - (st.t or 0)) > 5 then

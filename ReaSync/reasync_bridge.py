@@ -46,7 +46,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.8"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.4.9"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 
@@ -205,6 +205,58 @@ def item_recs(ops):
             for it in op.get("items") or []:
                 if isinstance(it, dict):
                     yield it
+
+
+PLUGIN_DIR = "ReaSync Plugins"                       # (in the session folder: FXS.T3K.DIR in ReaSync.lua)
+PLUGIN_FILE = re.compile(r"t3k-[0-9a-f]{16,64}\.bin")   # TONE3000's models, named after their contents
+
+
+def plugin_files(ops):
+    """Names of the plugin files (TONE3000 models) the tracks in these ops use."""
+    out = []
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        recs = [op.get("rec")] if op.get("op") == "track" else op.get("tracks") if op.get("op") == "full" else None
+        for rec in recs or []:
+            for e in (rec.get("fx") if isinstance(rec, dict) else None) or []:
+                for f in (e.get("f") if isinstance(e, dict) else None) or []:
+                    n = f.get("n") if isinstance(f, dict) else None
+                    if isinstance(n, str) and PLUGIN_FILE.fullmatch(n) and n not in out:
+                        out.append(n)
+    return out
+
+
+TONE3000_KEY = "TONE3000 (needs"     # how ReaSync.lua's tracks name TONE3000 (FXS.T3K.KEY)
+
+
+def plugin_label(raw) -> str:
+    """A plugin's name for people: 'VST3: Pro-Q 3 (FabFilter)' -> 'Pro-Q 3'. "" for ReaSync's own effect."""
+    s = re.sub(r"[\x00-\x1f]", " ", str(raw or "")).strip()[:160]
+    if not s or "reasync" in s.lower() and TONE3000_KEY not in s:
+        return ""
+    if s.startswith(TONE3000_KEY):
+        return "TONE3000"
+    if s.startswith("JS:"):
+        return "JS: " + s[3:].strip().replace("\\", "/")
+    s = re.sub(r"^(VST3?|CLAP|AUv?3?|LV2|DX)i?: *", "", s)
+    return re.sub(r"(?<=\S) *\([^()]*\)$", "", re.sub(r" *\((\d+ out|mono|\d+ch)\)$", "", s)).strip()
+
+
+def merge_plugins(synced, own) -> list:
+    """[{n: name, synced: bool, who: [people]}]: the synced ones first. own: {person: [names]}."""
+    out = {}
+    for n in synced:
+        if n:
+            out.setdefault(n.lower(), {"n": n, "synced": True, "who": []})
+    for who, names in own.items():
+        for n in names:
+            e = out.setdefault(n.lower(), {"n": n, "synced": False, "who": []}) if n else None
+            if e and not e["synced"] and who not in e["who"]:
+                e["who"].append(who)
+    for e in out.values():
+        e["who"].sort(key=str.lower)
+    return sorted(out.values(), key=lambda e: (not e["synced"], e["n"].lower()))
 
 
 # ---------------------------------------------------------------------------
@@ -1350,11 +1402,9 @@ class Bridge:
                 rec["path"] = Path(p.replace("\\", "/")).name
 
     def queue_media_for(self, peer: Peer, ops):
-        """Put the audio files these ops refer to on the peer's file lane."""
-        for rec in item_recs(ops):
-            if rec.get("kind") != "audio" or not rec.get("path"):
-                continue
-            path_s = rec["path"]
+        """Put the audio files (and TONE3000 models) these ops refer to on the peer's file lane."""
+        paths = [rec["path"] for rec in item_recs(ops) if rec.get("kind") == "audio" and rec.get("path")]
+        for path_s in paths + [str(self.media_dir() / PLUGIN_DIR / n) for n in plugin_files(ops)]:
             if not self.may_send(path_s):
                 continue
             if self.file_origin.get(norm(path_s)) == peer.pid:
@@ -1387,7 +1437,8 @@ class Bridge:
             log(f"not sending {p.name} to {peer.name}: its track/items were deleted")
             return
         # a take that was just recorded may still be being finalised: wait until it stops changing
-        for _ in range(30):
+        # (TONE3000 models are written in one go, so they needn't wait)
+        for _ in range(0 if PLUGIN_FILE.fullmatch(p.name) else 30):
             if self.send_dropped(peer, path_s):
                 return
             a = p.stat()
@@ -1800,6 +1851,9 @@ class Bridge:
                             pass
         stem, suf = os.path.splitext(safe)
         folder = self.media_dir()
+        if PLUGIN_FILE.fullmatch(safe):
+            folder = folder / PLUGIN_DIR
+            folder.mkdir(parents=True, exist_ok=True)
         n = 1
         while True:
             cand = folder / (safe if n == 1 else f"{stem}_{n}{suf}")

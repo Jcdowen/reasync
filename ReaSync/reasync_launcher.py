@@ -12,6 +12,7 @@ import hmac
 import base64
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -483,6 +484,41 @@ def project_name_for(cfg, code):
 def owner_proof(token, nonce):
     """Proves we made a project (we hold its owner token) without sending the token."""
     return hmac.new(hashlib.sha256(token.encode()).hexdigest().encode(), nonce.encode(), hashlib.sha256).hexdigest()
+
+
+_rpp_plugins = {}   # path -> ((mtime, size), names)
+
+
+def rpp_plugins(path):
+    """The plugins a saved REAPER project uses, by name (read again only when the file changed)."""
+    try:
+        s = os.stat(path)
+        key = (s.st_mtime, s.st_size)
+        if _rpp_plugins.get(str(path), (None,))[0] != key:
+            names = set()
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    m = re.match(r"""\s*<(VST|JS|CLAP|AU|LV2|DX) (?:"([^"]*)"|'([^']*)'|`([^`]*)`|(\S+))""", line)
+                    if m:
+                        n = next((g for g in m.groups()[1:] if g), "")
+                        names.add(rb.plugin_label("JS:" + n if m.group(1) == "JS" else n))
+            _rpp_plugins[str(path)] = (key, sorted(names - {""}, key=str.lower))
+        return _rpp_plugins[str(path)][1]
+    except OSError:
+        return []
+
+
+def project_plugins(name, theirs, me):
+    """What the song uses: what the server knows, plus what's in this computer's copy of it."""
+    theirs = [e for e in theirs or [] if isinstance(e, dict) and e.get("n")]
+    own = {}
+    for e in theirs:
+        for w in e.get("who") or []:
+            own.setdefault(str(w), []).append(str(e["n"]))
+    folder = sessions_root() / safe_name(name)
+    mine = own.setdefault(me or "you", [])
+    mine += [n for n in rpp_plugins(folder / (safe_name(name) + ".rpp")) if n not in mine]
+    return rb.merge_plugins([str(e["n"]) for e in theirs if e.get("synced")], own)
 
 
 def presence(cfg, codes, owners=None, by=""):
@@ -1978,7 +2014,10 @@ def serve():
                     v["todo"], v["full_todo"] = download_needed(names[code], v["media"], v["full_res"])
                     v["proxied"] = any(isinstance(e, list) and len(e) > 2 and e[2] for e in v["media"])
                     del v["media"]
-        return {"online": sum(v["online"] or 0 for v in by.values()), "projects": merged, "servers": by}
+        plugins = {c: project_plugins(n, merged.get(c, {}).pop("plugins", None), cfg.get("username", ""))
+                   for c, n in names.items()}
+        return {"online": sum(v["online"] or 0 for v in by.values()), "projects": merged, "servers": by,
+                "plugins": plugins}
 
     upd = {"from": None}
 

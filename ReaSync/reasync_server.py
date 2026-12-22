@@ -362,6 +362,25 @@ class Project:
             mem.append(name)
             atomic_write(self.folder / "project.json", json.dumps(self.meta, indent=1))
 
+    # ----- the plugins the song uses -----
+    def note_plugins(self, name, names):
+        """Someone's ReaSync says which plugins their copy uses (their own ones aren't synced, only named)."""
+        if not isinstance(names, list):
+            return
+        mine = sorted({x for x in (rb.plugin_label(n) for n in names[:300] if isinstance(n, str)) if x}, key=str.lower)
+        have = self.meta.get("plugins")
+        if not isinstance(have, dict):
+            have = self.meta["plugins"] = {}
+        if have.get(name) != mine and (name in have or len(have) < 100):
+            have[name] = mine
+            atomic_write(self.folder / "project.json", json.dumps(self.meta, indent=1))
+
+    def plugins(self):
+        synced = [rb.plugin_label(e.get("k")) for t in self.state["tracks"].values() if isinstance(t, dict)
+                  for e in (t.get("fx") or []) if isinstance(e, dict)]
+        own = self.meta.get("plugins")
+        return rb.merge_plugins(synced, own if isinstance(own, dict) else {})
+
     def online(self):
         return sorted({x.name for x in self.peers.values() if x.name.lower() != "launcher"}, key=str.lower)
 
@@ -1156,6 +1175,7 @@ class Server:
                     size, nfiles, start, files = await asyncio.get_running_loop().run_in_executor(None, p.media_size)
                     out[str(p.id)] = {"online": len(on), "names": on, "total": len(p.members()), "name": p.name,
                                       "bytes": size, "files": nfiles, "proxy_bytes": start, "media": files,
+                                      "plugins": p.plugins(),
                                       "mine": self.is_owner(p, q.get("owner", ""), hello.get("by", ""), nonce)}
                 elif p:
                     wrong += 1     # (each one is a guess at that project's code)
@@ -1350,6 +1370,8 @@ class Server:
                 if op.get("op") in ("rec", "presence", "mixmode", "error_report", "chat"):
                     op["user"] = peer.name          # the server says who sent it; nobody can pretend
                 if op.get("op") == "presence":
+                    if "plug" in op:
+                        p.note_plugins(peer.name, op.pop("plug"))
                     peer.presence = op
                 if op.get("op") == "chat":
                     op["text"] = str(op.get("text", ""))[:500]

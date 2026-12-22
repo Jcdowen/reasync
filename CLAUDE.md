@@ -67,6 +67,12 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   (`listen`/`sniff` peek for a TLS hello; old clients wait for the plain challenge). Every proof on a TLS connection uses
   `rb.bind_nonce(nonce, sha256(cert))`, so a relay with its own certificate fails. Clients remember servers that
   encrypt (`tls_servers.json`) and never go plain with them again. `--no-tls` turns it off.
+- **TONE3000 (1.4.9+):** `FXS.T3K` in ReaSync.lua syncs its whole state (`vst_chunk`), not just knobs: knobs by name in
+  `pm`, the small part of the state in `s`, a content id in `c`, and models (`BIG`+ bytes) as files `t3k-<hash>.bin` in
+  `<session>/ReaSync Plugins/`, which the bridge sends (`plugin_files`). **Never change `KEY`**: it's a name REAPER can't find,
+  so older clients keep the entry untouched instead of adding or removing the plugin.
+- **Plugins used in song (1.4.9+):** ReaSync.lua puts its plugin names in a presence op (`plug`), the server keeps them per
+  person in `project.json` (`note_plugins`), and the launcher's helper merges in the local .rpp (`project_plugins`).
 - **Proxies (1.4.0+):** the server makes `projects/<n>/proxies/<file>.proxy.opus` with ffmpeg for audio over
   `PROXY_MIN` and `send_file` sends it (offer has `proxy_of`) to peers whose hello said `proxies` and not `full_res`.
   The bridge stores it in `<session>/ReaSync Proxies/` and never maps it in `recv_paths`; ReaSync.lua plays it

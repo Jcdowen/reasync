@@ -98,6 +98,17 @@ struct ProjPresence {
     mine: bool,
 }
 
+/// One plugin a song uses
+#[derive(Deserialize, Clone, Default)]
+#[serde(default)]
+struct SongPlugin {
+    n: String,
+    /// ReaSync keeps it the same for everyone
+    synced: bool,
+    /// otherwise: whose copy has it
+    who: Vec<String>,
+}
+
 fn size_text(b: u64) -> String {
     let b = b as f64;
     if b >= 1e9 { format!("{:.1} GB", b / 1e9) } else if b >= 1e6 { format!("{:.0} MB", b / 1e6) } else { format!("{:.0} KB", (b / 1e3).max(1.0)) }
@@ -219,6 +230,8 @@ struct App {
     form: Settings,
     server_entry: String,
     presence: Option<(u64, HashMap<String, ProjPresence>)>,
+    /// project code -> the plugins it uses
+    plugins: HashMap<String, Vec<SongPlugin>>,
     server_presence: HashMap<String, ServerPresence>,
     server_offline: bool,
     presence_busy: bool,
@@ -303,6 +316,34 @@ fn when(t: f64) -> String {
 }
 
 /// "today 08:26", "yesterday 21:10", "13 Dec" (or "14 Dec 2025" in another year)
+/// "Plugins used in song (5)": hover over it for the list
+fn plugins_used(ui: &mut egui::Ui, l: &[SongPlugin]) {
+    let text = RichText::new(format!("Plugins used in song ({})", l.len())).small().underline().color(Color32::from_gray(185));
+    ui.add(egui::Label::new(text).sense(egui::Sense::hover())).on_hover_ui(|ui| {
+        ui.set_max_width(380.0);
+        const MOST: usize = 25;   // (each part: a tooltip can't scroll)
+        for (synced, title, color) in [(true, "Synced for everyone", LIVE),
+                                       (false, "Not synced (you need the plugin yourself to hear it)", WARN)] {
+            let part: Vec<_> = l.iter().filter(|x| x.synced == synced).collect();
+            if part.is_empty() {
+                continue;
+            }
+            ui.label(RichText::new(title).small().strong().color(color));
+            for x in part.iter().take(MOST) {
+                ui.horizontal(|ui| {
+                    ui.label(&x.n);
+                    if !x.who.is_empty() {
+                        ui.label(RichText::new(x.who.join(", ")).small().color(MUTED));
+                    }
+                });
+            }
+            if part.len() > MOST {
+                ui.label(RichText::new(format!("and {} more", part.len() - MOST)).small().color(MUTED));
+            }
+        }
+    });
+}
+
 fn short_when(t: f64) -> String {
     if t <= 0.0 {
         return "never opened".into();
@@ -403,6 +444,7 @@ impl App {
             form: Settings { reaper: String::new(), servers: HashMap::new(), add_code: String::new(), tests: HashMap::new() },
             server_entry: String::new(),
             presence: None,
+            plugins: HashMap::new(),
             server_presence: HashMap::new(),
             server_offline: false,
             presence_busy: false,
@@ -666,6 +708,11 @@ impl App {
                         .and_then(|v| serde_json::from_value::<HashMap<String, ProjPresence>>(v).ok())
                         .unwrap_or_default();
                     self.presence = Some((n, projects));
+                    self.plugins = result
+                        .get("plugins")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
                     self.server_presence = result
                         .get("servers")
                         .cloned()
@@ -1113,10 +1160,16 @@ impl App {
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join("  \u{00b7}  ");
-                    let r = ui.label(RichText::new(line).small().color(if pres.as_ref().map(|x| x.online > 0).unwrap_or(false) { LIVE } else { MUTED }));
-                    if !detail.is_empty() {
-                        r.on_hover_text(format!("{}\nlast opened {}", detail.join("\n"), when(p.last)));
-                    }
+                    let plugins = self.plugins.get(&p.code).filter(|l| !l.is_empty());
+                    ui.horizontal(|ui| {
+                        let r = ui.label(RichText::new(line).small().color(if pres.as_ref().map(|x| x.online > 0).unwrap_or(false) { LIVE } else { MUTED }));
+                        if !detail.is_empty() {
+                            r.on_hover_text(format!("{}\nlast opened {}", detail.join("\n"), when(p.last)));
+                        }
+                        if let Some(l) = plugins {
+                            plugins_used(ui, l);
+                        }
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.menu_button("More", |ui| {
@@ -2050,6 +2103,43 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hovering_lists_the_plugins() {
+        let l = vec![SongPlugin { n: "ReaEQ".into(), synced: true, who: vec![] },
+                     SongPlugin { n: "Pro-Q 3".into(), synced: false, who: vec!["Robin".into()] }];
+        fn texts(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|x| texts(x, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut frame = |t: f64, at: Option<egui::Pos2>| {
+            let input = egui::RawInput {
+                time: Some(t),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                events: at.map(egui::Event::PointerMoved).into_iter().collect(),
+                ..Default::default()
+            };
+            let mut seen = Vec::new();
+            for s in ctx.run(input, |ctx| { egui::CentralPanel::default().show(ctx, |ui| plugins_used(ui, &l)); }).shapes {
+                texts(&s.shape, &mut seen);
+            }
+            seen
+        };
+        assert_eq!(frame(0.0, None), ["Plugins used in song (2)"]); // closed until you hover
+        frame(0.1, Some(egui::pos2(30.0, 15.0)));
+        let mut seen = Vec::new();
+        for i in 1..40 {
+            seen = frame(0.1 + i as f64 * 0.1, None);
+        }
+        for want in ["Synced for everyone", "ReaEQ", "Pro-Q 3", "Robin"] {
+            assert!(seen.iter().any(|x| x == want), "{want} missing from {seen:?}");
+        }
+        frame(5.0, Some(egui::pos2(500.0, 390.0)));
+        assert_eq!(frame(5.5, None), ["Plugins used in song (2)"]); // and closes again
+    }
 
     #[test]
     fn colours_and_dates() {
