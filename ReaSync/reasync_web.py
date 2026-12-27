@@ -215,9 +215,11 @@ class WebUI:
                 headers[k.strip().lower()] = v.strip()
             n = int(headers.get("content-length") or 0)
             if method == "POST" and path.split("?", 1)[0] == "/api/import":
-                return await self.upload(reader, writer, path, headers, n)
+                await self.upload(reader, writer, path, headers, n)
+                return await self.linger(reader)
             if method == "POST" and path.split("?", 1)[0] == "/api/update":
-                return await self.upload_update(reader, writer, headers, n)
+                await self.upload_update(reader, writer, headers, n)
+                return await self.linger(reader)
             if method == "GET" and path.split("?", 1)[0] == "/api/download":
                 return await self.download(writer, path, headers)
             if n > MAX_BODY:
@@ -231,6 +233,19 @@ class WebUI:
                 writer.close()
             except OSError:
                 pass
+
+    async def linger(self, reader):
+        """After refusing an upload, take what's still coming for a moment: closing with data unread resets
+        the connection, and the browser shows a network error instead of the reason."""
+        left = 64 << 20
+        try:
+            while left > 0:
+                d = await asyncio.wait_for(reader.read(1 << 20), 0.5)
+                if not d:
+                    break
+                left -= len(d)
+        except asyncio.TimeoutError:
+            pass
 
     async def send(self, writer, code, ctype, body, extra=()):
         reason = {200: "OK", 303: "See Other", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",

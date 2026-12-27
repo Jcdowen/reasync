@@ -228,7 +228,7 @@ Delete a track (or its items) while its audio is still going out, and the send s
 ### Files: only the session folder is ever shared
 Each project has a session folder inside your sessions folder (chosen once, the first time). Your project records into it while ReaSync runs.
 
-ReaSync never sends files from anywhere else, never opens a path someone else sent, and only writes received files into that folder. Audio you drag in from elsewhere is copied into the session folder first.
+ReaSync never sends files from anywhere else, never opens a path someone else sent, and only writes received files into that folder. Audio you drag in from elsewhere is copied into the session folder first. If a different file with that name is already there, yours gets a number (`Kick_2.wav`). Songs never mix up files that happen to share a name: a file from another song is only used when its contents are exactly the same, and then it's copied over instead of downloaded again.
 
 Files that go missing are requested again automatically. A track waiting for a file **flashes orange** on your screen. The window shows every transfer with progress and speed. Every 10 minutes a backup copy of your project goes into `<session>\Backups\`.
 

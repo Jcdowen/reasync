@@ -20,7 +20,7 @@
 local r = reaper
 local K = {}   -- constants
 local open_panel
-local VERSION = "1.4.10"   -- must match reasync_bridge.py
+local VERSION = "1.4.11"   -- must match reasync_bridge.py
 
 ---------------------------------------------------------------------------
 -- Paths (must match the bridge's --dir; default is <REAPER resource>/ReaSync)
@@ -425,6 +425,20 @@ local function file_size(p)
   local s = f:seek("end"); f:close(); return s
 end
 
+-- The same audio? Compared byte by byte: takes exported at the same length have the same size.
+function K.same_file(a, b)
+  if file_size(a) ~= file_size(b) then return false end
+  local fa, fb = io.open(a, "rb"), io.open(b, "rb")
+  local same = fa and fb and true or false
+  while same do
+    local x, y = fa:read(1048576), fb:read(1048576)
+    if x ~= y then same = false elseif not x then break end
+  end
+  if fa then fa:close() end
+  if fb then fb:close() end
+  return same
+end
+
 -- Put a file into this session's folder and return its path there (nil if that failed).
 -- Files that merely arrived in Unsorted / the old received folder are moved; anything else is copied.
 local function into_session(p)
@@ -434,15 +448,15 @@ local function into_session(p)
   local bn = basename(p)
   local stem, ext = bn:match("^(.-)(%.[^.]*)$")
   stem, ext = stem or bn, ext or ""
-  local size = file_size(p)
-  local dst, n = media_dir .. "/" .. bn, 2
-  while r.file_exists(dst) do
-    if size and file_size(dst) == size then return dst end -- already in the session folder
-    dst = string.format("%s/%s_%d%s", media_dir, stem, n, ext); n = n + 1
-  end
   local np = norm_path(p)
   local uns, leg = norm_path(MEDIA_ROOT .. "/Unsorted/"), norm_path(MEDIA .. "/")
   local received = np:sub(1, #uns) == uns or np:sub(1, #leg) == leg
+  local dst, n = media_dir .. "/" .. bn, 2
+  -- (a name is also taken when someone else's file of that name is here as a proxy)
+  while r.file_exists(dst) or (not received and K.proxy_file(dst)) do
+    if K.same_file(p, dst) then return dst end -- already in the session folder
+    dst = string.format("%s/%s_%d%s", media_dir, stem, n, ext); n = n + 1
+  end
   if received and os.rename(p, dst) then return dst end
   if K.copy_file(p, dst) then return dst end
   return nil
@@ -1502,12 +1516,13 @@ end
 
 -- Find a file someone else's item refers to. For safety this ONLY looks in the
 -- shared folder, by bare file name; a path sent by someone else is never opened.
+-- And only in THIS session's folder (or where files land before the session is known): another
+-- song's Kick.wav is a different Kick.wav. When another song has the very same file, the bridge
+-- checks its contents and copies it over (pick_local_name).
 local function find_media(path)
   local bn = basename(path)
   if bn == "" or bn:sub(1, 1) == "." then return nil end
   if media_dir and r.file_exists(media_dir .. "/" .. bn) then return media_dir .. "/" .. bn end
-  -- look exactly where the bridge looks when it decides "I already have this file":
-  -- the sessions folder and the old received-files folder, two levels deep
   local function search(dir, depth)
     if r.file_exists(dir .. "/" .. bn) then return dir .. "/" .. bn end
     if depth >= 2 then return nil end
@@ -1522,7 +1537,7 @@ local function find_media(path)
     end
     return nil
   end
-  return search(MEDIA_ROOT, 0) or search(MEDIA, 0)
+  return (media_dir and search(media_dir, 1)) or search(MEDIA_ROOT .. "/Unsorted", 1) or search(MEDIA, 0)
 end
 
 -- Proxies (1.4.0+): the server makes a small Opus copy of every big audio file. Unless Full-res is on,
@@ -1611,6 +1626,12 @@ local function apply_item(rec, ctx)
             r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", "", true)
             ui.missing[basename(rec.path)] = nil
           else
+            -- it played another file until now: silent until the new one is here (retry_missing_media
+            -- fills in items that have no file), instead of playing the old one for good
+            if source_path(take) ~= "" and r.PCM_Source_CreateFromType then
+              local none, old = r.PCM_Source_CreateFromType("WAVE"), r.GetMediaItemTake_Source(take)
+              if none and r.SetMediaItemTake_Source(take, none) and old then r.PCM_Source_Destroy(old) end
+            end
             r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_proxy", "", true)
             r.GetSetMediaItemInfo_String(it, "P_EXT:reasync_path", rec.path, true)
             ui.missing[basename(rec.path)] = true
@@ -2852,9 +2873,22 @@ function K.retry_missing_media(now)
   ui.missing = missing
   local names = json.array({})
   for n in pairs(missing) do names[#names + 1] = n end
+  if #names == 0 then ui.need_logged = nil end
   if #names > 0 and now >= timers.next_need and not ui.paused then
     timers.next_need = now + 6
-    rlog("missing %d file(s), asking for them: %s", #names, table.concat(names, ", "))
+    table.sort(names)
+    local all = table.concat(names, ", ")
+    if all ~= ui.need_logged or now >= (timers.need_log or 0) then   -- (not the same line every 6 s)
+      ui.need_logged, timers.need_log = all, now + 600
+      rlog("missing %d file(s), asking for them: %s", #names, all)
+    end
+    -- at most 50 are looked at per request: take turns, so files nobody has don't block the rest
+    if #names > 50 then
+      local from = (ui.need_from or 0) % #names
+      local some = json.array({})
+      for i = 1, 50 do some[i] = names[(from + i - 1) % #names + 1] end
+      ui.need_from, names = from + 50, some
+    end
     send_ops({ { op = "need_media", names = names } })
   end
 end
@@ -2923,6 +2957,12 @@ local function sync_step(now)
   r.SetExtState("ReaSync", "alive", tostring(r.time_precise()), false)   -- the undo/redo actions check this
   if not recording then U.poll(now) end
   local cur = snapshot(force)
+  -- a file from elsewhere goes into the session folder first, so the item goes out once, with its final
+  -- file name (that name may differ: Kick_2.wav when there's a Kick.wav already)
+  if force and not ui.paused and next(outside_files) and session_known() then
+    K.auto_collect()
+    cur = snapshot(true)
+  end
   claim_new(cur)
   apply_hold(cur)
   local ops = diff(last, cur)

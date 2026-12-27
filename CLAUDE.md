@@ -74,6 +74,9 @@ manual is `ReaSync/README.md`; keep it up to date with every change.
   so older clients keep the entry untouched instead of adding or removing the plugin.
 - **Plugins used in song (1.4.9+):** ReaSync.lua puts its plugin names in a presence op (`plug`), the server keeps them per
   person in `project.json` (`note_plugins`), and the launcher's helper merges in the local .rpp (`project_plugins`).
+- **Same name isn't the same file:** outside the current project's folder a file only counts as "already here" when its
+  contents match (`pick_local_name` compares sha1 and copies it into the project; `find_shared` and Lua's `find_media` never
+  look by name in other songs). Before this, another song's `Kick.wav` was played and even uploaded. `test/test_same_name.py`.
 - **Proxies (1.4.0+):** the server makes `projects/<n>/proxies/<file>.proxy.opus` with ffmpeg for audio over
   `PROXY_MIN` and `send_file` sends it (offer has `proxy_of`) to peers whose hello said `proxies` and not `full_res`.
   The bridge stores it in `<session>/ReaSync Proxies/` and never maps it in `recv_paths`; ReaSync.lua plays it

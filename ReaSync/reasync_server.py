@@ -1476,6 +1476,8 @@ class Server:
                 stops = peer.stops = set()
             if len(stops) < 1000:
                 stops.add(str(msg.get("id")))
+            for k in [k for k in p.need_seen if k[0] == peer.pid]:
+                p.need_seen.pop(k, None)   # (what they ask for after resuming is answered at once)
         elif t == "file_chunk":
             inc = peer.incoming.get(msg.get("id"))
             if inc:
@@ -1630,6 +1632,8 @@ class Server:
                     await self.send_file(peer, fp, path_s)
                 except FileNotFoundError:
                     pass
+                except rb.UnreadableFile as e:   # (a bad disk or permissions: don't cut everyone off over it)
+                    log(f"[{peer.project.name}] couldn't read {fp.name}: {e}")
                 finally:
                     peer.in_flight.discard(fp.name)
         except (ConnectionError, OSError):
@@ -1744,8 +1748,9 @@ class Server:
             elif self.want_proxy(peer.project, fp):   # being made: send it when it's ready (seconds)
                 loop.call_later(3, lambda: self.queue_file(peer, path_s) if peer.alive else None)
                 return
-        size = fp.stat().st_size
-        digest = await loop.run_in_executor(None, sha1_file, fp)
+        with rb.reading():
+            size = fp.stat().st_size
+            digest = await loop.run_in_executor(None, sha1_file, fp)
         fid = secrets.token_hex(8)
         fut = loop.create_future()
         peer.offer_waiters[fid] = fut

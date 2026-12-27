@@ -385,6 +385,7 @@ function r.GetMediaSourceParent() return nil end
 -- older REAPERs require the (unused) string buffer argument: be as strict
 function r.GetMediaSourceFileName(s, buf) assert(type(buf) == "string", "bad argument #2 to 'GetMediaSourceFileName' (string expected, got no value)") return s.file end
 function r.PCM_Source_CreateFromFile(p) return { file = p } end
+function r.PCM_Source_CreateFromType(t) return { file = "" } end
 function r.SetMediaItemTake_Source(t, s) t.src = s; bump() return true end
 function r.PCM_Source_Destroy() end
 

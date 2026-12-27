@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import ssl
 import base64
+import contextlib
 import hashlib
 import io
 import re
@@ -46,7 +47,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.10"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.4.11"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 
@@ -170,6 +171,21 @@ def sha1_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+class UnreadableFile(Exception):
+    """A file that's there but can't be read right now (not an OSError: those mean the connection broke)."""
+
+
+@contextlib.contextmanager
+def reading():
+    """Around reading a file to send, so a file problem is never taken for a connection problem."""
+    try:
+        yield
+    except FileNotFoundError:
+        raise
+    except OSError as e:
+        raise UnreadableFile(str(e)) from e
 
 
 def norm(p: str) -> str:
@@ -1174,6 +1190,7 @@ class Bridge:
         if paused != getattr(self, "xfer_paused", False):
             self.xfer_paused = paused
             log("transfers paused" if paused else "transfers resumed")
+            self.need_seen.clear()   # (so REAPER's next request after resuming goes straight out)
             if paused:   # stop what's coming in (it starts again from the beginning on resume)
                 for peer in list(self.peers.values()):
                     for fid, inc in list(peer.incoming.items()):
@@ -1373,9 +1390,18 @@ class Bridge:
                 path_s = await peer.file_queue.get()
                 p = Path(path_s)
                 try:
-                    await self.send_file(peer, p, path_s, p.stat().st_size)
+                    with reading():
+                        size = p.stat().st_size
+                    await self.send_file(peer, p, path_s, size)
                 except FileNotFoundError:
                     pass
+                except UnreadableFile as e:   # (in use, or a bad disk: that file waits, the connection doesn't care)
+                    if path_s not in self.blocked_logged:
+                        self.blocked_logged.add(path_s)
+                        log(f"couldn't read {p.name}: {e} - trying again every now and then")
+                    peer.sent_files = {k for k in peer.sent_files if k[0] != path_s}
+                    asyncio.get_running_loop().call_later(
+                        15, lambda s=path_s: self.queue_file(peer, s) if peer.alive else None)
                 finally:
                     peer.in_flight.discard(p.name)
         except (ConnectionError, OSError) as e:
@@ -1441,13 +1467,15 @@ class Bridge:
         for _ in range(0 if PLUGIN_FILE.fullmatch(p.name) else 30):
             if self.send_dropped(peer, path_s):
                 return
-            a = p.stat()
-            await asyncio.sleep(0.7)
-            b = p.stat()
+            with reading():
+                a = p.stat()
+                await asyncio.sleep(0.7)
+                b = p.stat()
             if (a.st_size, a.st_mtime) == (b.st_size, b.st_mtime):
                 break
-        size = p.stat().st_size
-        digest = await loop.run_in_executor(None, sha1_file, p)
+        with reading():
+            size = p.stat().st_size
+            digest = await loop.run_in_executor(None, sha1_file, p)
         fid = secrets.token_hex(8)
         fut = loop.create_future()
         peer.offer_waiters[fid] = fut
@@ -1472,8 +1500,10 @@ class Bridge:
         log(f"sending {p.name} ({size / 1e6:.1f} MB) to {peer.name}")
         t0 = time.monotonic()
         peer.out_xfer = {"name": p.name, "size": size, "done": 0, "t0": t0}
+        with reading():
+            f = open(p, "rb")
         try:
-            with open(p, "rb") as f:
+            with f:
                 while True:
                     if self.send_dropped(peer, path_s):
                         await peer.send({"type": "file_cancel", "id": fid})
@@ -1488,7 +1518,12 @@ class Bridge:
                         peer.out_xfer.pop("paused", None)
                         t0 += time.monotonic() - p0            # (the pause doesn't count in speed or limit)
                         peer.out_xfer["t0"] += time.monotonic() - p0
-                    chunk = f.read(CHUNK)
+                    try:
+                        with reading():
+                            chunk = f.read(CHUNK)
+                    except UnreadableFile:
+                        await peer.send({"type": "file_cancel", "id": fid})
+                        raise
                     if not chunk:
                         break
                     await peer.send({"type": "file_chunk", "id": fid,
@@ -1550,13 +1585,17 @@ class Bridge:
         return False
 
     def find_shared(self, name: str):
-        """Find a file by bare name inside the shared folder only."""
+        """Find a file by bare name, in this project's own folder only: a file with the same name in
+        another project is most likely a different one (every song has its Kick.wav). Only TONE3000 models
+        are looked for in all of them - their names come from their contents."""
         name = Path(str(name).replace("\\", "/")).name
         if not name or name.startswith("."):
             return None
         want = os.path.normcase(name)
-        first = [self.media_dir()]
-        for root in first + [Path(r) for r in self.shared_roots()]:
+        roots = [self.media_dir()]
+        if PLUGIN_FILE.fullmatch(name):
+            roots += [Path(r) for r in self.shared_roots()]
+        for root in roots:
             try:
                 direct = root / name
                 if direct.is_file() and self.may_send(str(direct)):
@@ -1874,8 +1913,23 @@ class Bridge:
         if PLUGIN_FILE.fullmatch(safe):   # (named after its contents: never "name_2.bin")
             dest = self.plugin_file_here(safe, size, digest)
             return dest, dest.is_file() and dest.stat().st_size == size and sha1_file(dest) == digest
-        # already have an identical copy anywhere in the sessions folder? use it, don't download again
-        want = os.path.normcase(safe)
+        # the name it gets in this project's folder (or it's there already)
+        stem, suf = os.path.splitext(safe)
+        folder = self.media_dir()
+        n = 1
+        while True:
+            cand = folder / (safe if n == 1 else f"{stem}_{n}{suf}")
+            if not cand.exists():
+                break
+            try:
+                if cand.stat().st_size == size and sha1_file(cand) == digest:
+                    return cand, True
+            except OSError:
+                pass
+            n += 1
+        # an identical copy anywhere else in the sessions folder? use that, don't download again
+        # (ReaSync.lua only looks in this project's folder, so another project's copy is copied over)
+        want, here = os.path.normcase(safe), os.path.normcase(os.path.realpath(folder)) + os.sep
         for root in self.shared_roots():
             for dirpath, dirs, files in os.walk(root):
                 if dirpath.count(os.sep) - root.count(os.sep) >= 2:
@@ -1884,23 +1938,21 @@ class Bridge:
                     if os.path.normcase(f) == want:
                         p = os.path.join(dirpath, f)
                         try:
-                            if os.path.getsize(p) == size and self.may_send(p) and sha1_file(Path(p)) == digest:
+                            if os.path.getsize(p) != size or not self.may_send(p) or sha1_file(Path(p)) != digest:
+                                continue
+                            if n == 1 and os.path.normcase(os.path.realpath(p)).startswith(here):
                                 return Path(p), True
                         except OSError:
-                            pass
-        stem, suf = os.path.splitext(safe)
-        folder = self.media_dir()
-        n = 1
-        while True:
-            cand = folder / (safe if n == 1 else f"{stem}_{n}{suf}")
-            if not cand.exists():
-                return cand, False
-            try:
-                if cand.stat().st_size == size and sha1_file(cand) == digest:
-                    return cand, True
-            except OSError:
-                pass
-            n += 1
+                            continue
+                        tmp = cand.with_name(cand.name + ".part")
+                        try:
+                            shutil.copyfile(p, tmp)
+                            os.replace(tmp, cand)
+                            log(f"{cand.name}: already here, in {Path(p).parent.name} - copied into this project")
+                            return cand, True
+                        except OSError:   # (disk full, or in use: download it after all)
+                            tmp.unlink(missing_ok=True)
+        return cand, False
 
     async def handle(self, peer: Peer, msg):
         t = msg.get("type")
@@ -1960,8 +2012,13 @@ class Bridge:
                 have = local.exists() and local.stat().st_size == size
             else:
                 # checksums / folder search run on a worker thread so nobody else waits
-                local, have = await asyncio.get_running_loop().run_in_executor(
-                    None, self.pick_local_name, msg.get("name", "file"), size, digest)
+                try:
+                    local, have = await asyncio.get_running_loop().run_in_executor(
+                        None, self.pick_local_name, msg.get("name", "file"), size, digest)
+                except OSError as e:   # (say so: without an answer the server waits a minute for every file)
+                    log(f"can't put {str(msg.get('name', 'a file'))[:80]} into the session folder: {e}")
+                    await peer.send({"type": "file_reply", "id": fid, "want": False})
+                    return
             if not msg.get("proxy_of"):   # (items keep the original's path; a proxy is never sent on)
                 peer.recv_paths[msg["path"]] = str(local)
                 self.file_origin.setdefault(norm(str(local)), peer.pid)
@@ -1969,7 +2026,13 @@ class Bridge:
                 await peer.send({"type": "file_reply", "id": fid, "want": False})
                 return
             part = local.with_name(local.name + ".part")
-            peer.incoming[fid] = {"fh": open(part, "wb"), "part": part, "final": local,
+            try:
+                fh = open(part, "wb")
+            except OSError as e:
+                log(f"can't write {local.name}: {e}")
+                await peer.send({"type": "file_reply", "id": fid, "want": False})
+                return
+            peer.incoming[fid] = {"fh": fh, "part": part, "final": local,
                                   "sha1": digest, "h": hashlib.sha1(), "size": size,
                                   "done": 0, "t0": time.monotonic()}
             log(f"receiving {local.name} ({size / 1e6:.1f} MB) from {peer.name}")

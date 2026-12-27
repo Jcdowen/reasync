@@ -50,7 +50,10 @@ try:
     check("CS1. a file coming in shows as a transfer, with progress and speed",
           mid and mid["receiving"]["name"] == "take.wav" and mid["receiving"]["size"] > 0 and mid["receiving"]["rate"] > 0, mid)
     time.sleep(6)
-    s = stats(ck); cs = {c["name"]: c for c in s["connections"]}
+    for _ in range(80):   # (on Windows the paced transfers take a bit longer)
+        s = stats(ck); cs = {c["name"]: c for c in s["connections"]}
+        if cs.get("Bob", {}).get("files_out"): break
+        time.sleep(0.25)
     check("CS2. one row per person connected", set(cs) == {"Alice", "Bob"}, list(cs))
     a, b = cs["Alice"], cs["Bob"]
     L = a.get("latency") or {}

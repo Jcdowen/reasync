@@ -8,7 +8,7 @@ shutil.rmtree(ROOT, ignore_errors=True); os.makedirs(ROOT)
 results = []
 def check(label, cond, detail=""):
     results.append(bool(cond)); print(("PASS " if cond else "FAIL ") + label + ("" if cond else f"\n     {detail}"))
-env = dict(os.environ, REASYNC_TEST_CHUNK_DELAY="0.01")   # 64 KB every 10 ms: slow enough to catch mid-transfer
+env = dict(os.environ, REASYNC_TEST_CHUNK_DELAY="0.02")   # 64 KB every 20 ms (Windows skips waits under 16 ms): slow enough to catch mid-transfer
 S = [sys.executable, f"{NEW}/reasync_server.py", "--data", f"{ROOT}/server", "--port", "9601", "--advertise", "127.0.0.1"]
 pcode = subprocess.run(S + ["new", "Song"], capture_output=True, text=True).stdout.strip().rsplit(" ", 1)[-1]
 scode = subprocess.run(S + ["code"], capture_output=True, text=True).stdout.strip()

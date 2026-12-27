@@ -705,15 +705,16 @@ try:
           [(r.run('return tostring(math.floor(M.track("Keys").color))'), "audio:later_take.wav" in r.summary()) for r in everyone])
     same("W3. everyone identical after the flash")
 
-    # ---- a file the bridge kept in another folder of the sessions tree is still found ----
+    # ---- a file that landed in Unsorted is found; one with the same name in another song isn't used ----
     croot = os.path.dirname(C.run("return REASYNC_TEST.state().media_dir"))
-    os.makedirs(f"{croot}/Older Session", exist_ok=True)
-    open(f"{croot}/Older Session/kept_take.wav", "wb").write(os.urandom(2000))
+    os.makedirs(f"{croot}/Older Session", exist_ok=True); os.makedirs(f"{croot}/Unsorted", exist_ok=True)
+    open(f"{croot}/Older Session/kept_take.wav", "wb").write(b"another song's")
+    open(f"{croot}/Unsorted/kept_take.wav", "wb").write(os.urandom(2000))
     C.run('local it = reaper.AddMediaItemToTrack(M.track("Gtr")); it.pos = 95; it.len = 1; '
           'reaper.AddTakeToMediaItem(it); it.ext["P_EXT:reasync_path"] = "/x/kept_take.wav"; M.P.cc = M.P.cc + 1')
     ticks(4)
     cmd_ = C.run("return REASYNC_TEST.state().media_dir")
-    check("K1. REAPER finds a file anywhere the bridge would (other session folder) and links it from this session",
+    check("K1. REAPER finds a file that arrived before the session was known and links it from this session",
           C.run('for _, it in ipairs(M.P.items) do if it.take and it.take.src and it.take.src.file:find("kept_take") then return it.take.src.file end end') == f"{cmd_}/kept_take.wav",
           C.summary())
 
