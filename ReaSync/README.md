@@ -193,7 +193,7 @@ REAPER's own plug-ins (ReaEQ, ReaComp, ReaDelay, ReaVerbate, ReaGate, ReaXcomp, 
 
 Plug-ins sync by their knobs. Settings that aren't knobs (ReaVerb's impulse file, ReaSamplOmatic's sample, ReaEQ's band count) aren't synced yet.
 
-**TONE3000** syncs completely: the tones and models it has loaded, its blocks, its settings and every knob. Nobody needs to download the tones themselves: the models travel with the project, in the session folder's `ReaSync Plugins` (each one is sent once). The size of its window stays your own. It has to be the **VST3** version, installed on every computer that should hear it, and everyone needs ReaSync 1.4.9 or newer. For someone without the plugin, or with an older ReaSync, the track just plays without it, and it stays safe for everybody else. A big setup takes a few seconds to arrive.
+**TONE3000** syncs completely: the tones and models it has loaded, its blocks, its settings and every knob. Nobody needs to download the tones themselves: the models travel with the project, in the session folder's `ReaSync Plugins` (each one is sent once, and a tone you already have from another song is copied from there). The size of its window stays your own. It has to be the **VST3** version, installed on every computer that should hear it, and everyone needs ReaSync 1.4.10 or newer (in 1.4.9, a tone you had already used in another song could fail to load). For someone without the plugin, or with an older ReaSync, the track just plays without it, and it stays safe for everybody else. A big setup takes a few seconds to arrive.
 
 ### Ctrl+Z: undoes only YOUR changes
 Ctrl+Z and Ctrl+Shift+Z are REAPER's own, and ReaSync doesn't change them. Outside a ReaSync session, REAPER works exactly as normal.

@@ -58,6 +58,30 @@ try:
     while time.time() < end and not dst.exists(): time.sleep(0.2)
     check("PL4. the model reaches Bob, into the session's plugin folder", dst.exists() and dst.read_bytes() == model,
           [str(p) for p in B.rglob("*.bin*")])
+    # Bob has used these models in another project before (the same tone, reused in a new song)
+    def reuse(k, there, guid):
+        n = "t3k-" + k * 32 + ".bin"
+        (B / "sessions/Older song" / rb.PLUGIN_DIR).mkdir(parents=True, exist_ok=True)
+        (B / "sessions/Older song" / rb.PLUGIN_DIR / n).write_bytes(there)
+        return n
+    def lands(n, data, secs=10):
+        p, end = B / "sessions/Song" / rb.PLUGIN_DIR / n, time.time() + secs
+        while time.time() < end and not (p.exists() and p.read_bytes() == data): time.sleep(0.2)
+        return p.exists() and p.read_bytes() == data
+    def share(n, data, guid):
+        (A / "sessions/Song" / rb.PLUGIN_DIR / n).write_bytes(data)
+        send(A, [{"op": "track", "rec": {"guid": guid, "idx": 1, "name": "Two", "fx": [
+            {"k": "TONE3000 (needs ReaSync 1.4.9 or newer)", "on": True, "pm": {}, "c": n, "s": "", "f": [{"n": n, "at": 0, "z": len(data)}]}]}}])
+    m3, m4, m5 = os.urandom(90000), os.urandom(90000), os.urandom(90000)
+    n3 = reuse("c", m3, "{H}"); share(n3, m3, "{H}")
+    check("PL10. a model Bob already has in another project lands in this one too", lands(n3, m3))
+    n4 = reuse("d", m4[:500], "{I}"); share(n4, m4, "{I}")
+    check("PL11. ...and a broken copy there doesn't get in the way", lands(n4, m4))
+    n5 = reuse("e", m5, "{J}"); send(B, [{"op": "need_media", "names": [n5]}])
+    check("PL12. asking for one that's in another project fetches it from there", lands(n5, m5))
+    bad = B / "sessions/Song" / rb.PLUGIN_DIR / n3; bad.write_bytes(b"cut short")
+    send(B, [{"op": "need_media", "names": [n3]}])
+    check("PL13. a damaged model is replaced, under its own name", lands(n3, m3) and not list(bad.parent.glob("*_2.bin")), os.listdir(bad.parent))
     time.sleep(1)
     cfg = {"server_code": scode, "server": ""}
     pl = L.presence(cfg, [pcode])[1][pcode].get("plugins")

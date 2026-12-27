@@ -46,7 +46,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.9"   # bump on every release: updates only ever go to a HIGHER number
+VERSION = "1.4.10"   # bump on every release: updates only ever go to a HIGHER number
 PROTO = 3
 DEFAULT_PORT = 9340   # (0.3 and older used 9339)
 
@@ -1573,6 +1573,37 @@ class Bridge:
                 continue
         return None
 
+    def plugin_file_here(self, name: str, size=None, digest="") -> Path:
+        """Where a TONE3000 model belongs: this project's own ReaSync Plugins (ReaSync.lua looks nowhere else).
+        If another project here has the same one, it's copied over instead of downloaded again."""
+        folder = self.media_dir() / PLUGIN_DIR
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / name
+
+        def good(p):
+            try:
+                return p.is_file() and (size is None or p.stat().st_size == size) and (not digest or sha1_file(p) == digest)
+            except OSError:
+                return False
+        if good(dest):
+            return dest
+        for root in self.shared_roots():
+            try:
+                others = [d / PLUGIN_DIR / name for d in Path(root).iterdir()]
+            except OSError:
+                continue
+            for p in others:
+                if p != dest and good(p) and self.may_send(str(p)):
+                    tmp = dest.with_name(dest.name + ".copy")
+                    try:
+                        shutil.copyfile(p, tmp)
+                        os.replace(tmp, dest)
+                        log(f"{name}: already here, in {p.parent.parent.name}")
+                        return dest
+                    except OSError:
+                        tmp.unlink(missing_ok=True)
+        return dest
+
     def handle_need(self, names, requester=None):
         """Someone is missing these files: send the ones we have, ask around for the rest."""
         now = time.monotonic()
@@ -1589,7 +1620,12 @@ class Bridge:
             if now - self.need_seen.get(key, 0) < 4:
                 continue
             self.need_seen[key] = now
-            path = self.find_shared(name)
+            if requester is None and PLUGIN_FILE.fullmatch(name):
+                # (my own project needs this model: if it's in the folder already, that copy is no good)
+                dest = self.media_dir() / PLUGIN_DIR / name
+                path = None if dest.exists() or not self.plugin_file_here(name).exists() else str(dest)
+            else:
+                path = self.find_shared(name)
             if path and requester and requester in self.peers:
                 log(f"re-sending {name} to {self.peers[requester].name} (they're missing it)")
                 self.queue_file(self.peers[requester], path)
@@ -1835,6 +1871,9 @@ class Bridge:
         safe = Path(str(name).replace("\\", "/")).name
         if not safe or safe.startswith(".") or safe.endswith(".part"):
             safe = "file_" + digest[:8]
+        if PLUGIN_FILE.fullmatch(safe):   # (named after its contents: never "name_2.bin")
+            dest = self.plugin_file_here(safe, size, digest)
+            return dest, dest.is_file() and dest.stat().st_size == size and sha1_file(dest) == digest
         # already have an identical copy anywhere in the sessions folder? use it, don't download again
         want = os.path.normcase(safe)
         for root in self.shared_roots():
@@ -1851,9 +1890,6 @@ class Bridge:
                             pass
         stem, suf = os.path.splitext(safe)
         folder = self.media_dir()
-        if PLUGIN_FILE.fullmatch(safe):
-            folder = folder / PLUGIN_DIR
-            folder.mkdir(parents=True, exist_ok=True)
         n = 1
         while True:
             cand = folder / (safe if n == 1 else f"{stem}_{n}{suf}")
